@@ -204,6 +204,8 @@ function trendSpec(
     yField: field,
     seriesField: category,
     stack: type === 'bar',
+    // With few time buckets the auto bar width fills the whole plot.
+    barMaxWidth: 48,
     color: {
       type: 'ordinal',
       domain: names,
