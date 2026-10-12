@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -13,11 +15,20 @@ func setAffRebateTestGlobals(t *testing.T, percent float64) {
 	t.Helper()
 	oldQuotaPerUnit := common.QuotaPerUnit
 	oldPercent := common.AffTopUpRebatePercent
+	oldPrice := operation_setting.Price
+	ps := operation_setting.GetPaymentSetting()
+	oldConfirmed, oldVersion := ps.ComplianceConfirmed, ps.ComplianceTermsVersion
 	common.QuotaPerUnit = 500000
 	common.AffTopUpRebatePercent = percent
+	// Test orders are Amount=2, Money=10, i.e. paid at list price 5.
+	operation_setting.Price = 5
+	ps.ComplianceConfirmed = true
+	ps.ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
 	t.Cleanup(func() {
 		common.QuotaPerUnit = oldQuotaPerUnit
 		common.AffTopUpRebatePercent = oldPercent
+		operation_setting.Price = oldPrice
+		ps.ComplianceConfirmed, ps.ComplianceTermsVersion = oldConfirmed, oldVersion
 	})
 }
 
@@ -104,6 +115,7 @@ func TestEpayTopUpRebatesDirectInviterOnceAndOnlyOneLevel(t *testing.T) {
 	require.Error(t, inviter.TransferAffQuotaToQuota(200000))
 	order5 := createEpayTestOrder(t, 602, "AFFREBATE-B-3", PaymentProviderEpay, common.TopUpStatusPending)
 	order5.Amount = 30
+	order5.Money = 150
 	require.NoError(t, DB.Save(&order5).Error)
 	_, err = RechargeEpay(order5.TradeNo, "alipay", "127.0.0.1")
 	require.NoError(t, err)
@@ -195,4 +207,120 @@ func TestAffTopUpRebatePercentOption(t *testing.T) {
 	assert.Equal(t, 12.5, common.AffTopUpRebatePercent, "invalid values are ignored")
 	require.NoError(t, updateOptionMap("AffTopUpRebatePercent", "0"))
 	assert.Equal(t, 0.0, common.AffTopUpRebatePercent)
+}
+
+func TestEpayRebateBaseIsActualPaymentNotBonus(t *testing.T) {
+	truncateTables(t)
+	setAffRebateTestGlobals(t, 10)
+
+	insertAffRebateTestUser(t, 641, "aff_disc_a", 0)
+	insertAffRebateTestUser(t, 642, "aff_disc_b", 641)
+	// Credits $2 (1,000,000) but only $1 worth was paid (e.g. 50% discount):
+	// the rebate is 10% of the paid $1, not of the credited $2.
+	order := createEpayTestOrder(t, 642, "AFFREBATE-DISC", PaymentProviderEpay, common.TopUpStatusPending)
+	order.Money = 5
+	require.NoError(t, DB.Save(&order).Error)
+	_, err := RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.Equal(t, 1000000, getAffRebateTestUser(t, 642).Quota)
+	assert.Equal(t, 50000, getAffRebateTestUser(t, 641).AffQuota)
+
+	// Paying more than list price never rebates more than the credited quota.
+	order2 := createEpayTestOrder(t, 642, "AFFREBATE-OVER", PaymentProviderEpay, common.TopUpStatusPending)
+	order2.Money = 100
+	require.NoError(t, DB.Save(&order2).Error)
+	_, err = RechargeEpay(order2.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.Equal(t, 150000, getAffRebateTestUser(t, 641).AffQuota)
+}
+
+func TestTopUpRebateSkippedForSelfInviteAndWithoutCompliance(t *testing.T) {
+	truncateTables(t)
+	setAffRebateTestGlobals(t, 10)
+
+	insertAffRebateTestUser(t, 651, "aff_self", 651)
+	order := createEpayTestOrder(t, 651, "AFFREBATE-SELF", PaymentProviderEpay, common.TopUpStatusPending)
+	_, err := RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	self := getAffRebateTestUser(t, 651)
+	assert.Equal(t, 1000000, self.Quota)
+	assert.Equal(t, 0, self.AffQuota)
+
+	insertAffRebateTestUser(t, 652, "aff_nocomp_a", 0)
+	insertAffRebateTestUser(t, 653, "aff_nocomp_b", 652)
+	operation_setting.GetPaymentSetting().ComplianceConfirmed = false
+	order2 := createEpayTestOrder(t, 653, "AFFREBATE-NOCOMP", PaymentProviderEpay, common.TopUpStatusPending)
+	_, err = RechargeEpay(order2.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.Equal(t, 1000000, getAffRebateTestUser(t, 653).Quota)
+	assert.Equal(t, 0, getAffRebateTestUser(t, 652).AffQuota)
+}
+
+// A Stripe order's Money is what the wallet is credited; what the payer was
+// charged is CheckoutMoney, and only that earns a rebate.
+func TestStripeRebateBaseIsTheChargeNotTheCredit(t *testing.T) {
+	truncateTables(t)
+	setAffRebateTestGlobals(t, 10)
+	oldUnitPrice := setting.StripeUnitPrice
+	setting.StripeUnitPrice = 8
+	t.Cleanup(func() { setting.StripeUnitPrice = oldUnitPrice })
+	insertAffRebateTestUser(t, 641, "aff_stripe_a", 0)
+	insertAffRebateTestUser(t, 642, "aff_stripe_b", 641)
+
+	order := func(tradeNo string, checkoutMoney *float64) {
+		row := TopUp{
+			UserId: 642, Amount: 10, Money: 10, CheckoutMoney: checkoutMoney, TradeNo: tradeNo,
+			PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending,
+		}
+		if checkoutMoney != nil {
+			row.CreditQuota = common.GetPointer(5000000)
+		}
+		require.NoError(t, DB.Create(&row).Error)
+	}
+	// $10 with a 20% discount: charged 64 instead of 80. The rebate is 10% of $8.
+	order("STRIPE-DISCOUNT", common.GetPointer(64.0))
+	for range 2 { // Stripe delivers again when its acknowledgement was lost
+		require.NoError(t, Recharge("STRIPE-DISCOUNT", "cus_1", "127.0.0.1"))
+		assert.Equal(t, 5000000, getAffRebateTestUser(t, 642).Quota)
+		assert.Equal(t, 400000, getAffRebateTestUser(t, 641).AffQuota)
+		assert.Equal(t, int64(1), countAffRebateLogs(t, 641))
+	}
+	// The same order completed by an administrator earns the same, once.
+	order("STRIPE-MANUAL", common.GetPointer(64.0))
+	require.NoError(t, ManualCompleteTopUp("STRIPE-MANUAL", "127.0.0.1"))
+	require.NoError(t, ManualCompleteTopUp("STRIPE-MANUAL", "127.0.0.1"))
+	require.NoError(t, Recharge("STRIPE-MANUAL", "cus_1", "127.0.0.1"))
+	assert.Equal(t, 10000000, getAffRebateTestUser(t, 642).Quota)
+	assert.Equal(t, 800000, getAffRebateTestUser(t, 641).AffQuota)
+	// Orders from before CheckoutMoney were charged in full.
+	order("STRIPE-OLD", nil)
+	require.NoError(t, Recharge("STRIPE-OLD", "cus_1", "127.0.0.1"))
+	assert.Equal(t, 1300000, getAffRebateTestUser(t, 641).AffQuota)
+}
+
+// An order for no whole number of price units has Amount 0 and its credit in
+// CreditQuota. The rebate still follows the money.
+func TestEpayRebateOfAnExactTokenOrder(t *testing.T) {
+	truncateTables(t)
+	setAffRebateTestGlobals(t, 10)
+	insertAffRebateTestUser(t, 651, "aff_exact_a", 0)
+	insertAffRebateTestUser(t, 652, "aff_exact_b", 651)
+	require.NoError(t, DB.Create(&TopUp{
+		UserId: 652, CreditQuota: common.GetPointer(750000), FractionalUnits: common.GetPointer(1.5), Money: 6, TradeNo: "EPAY-EXACT",
+		PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay, Status: common.TopUpStatusPending,
+	}).Error)
+	_, err := RechargeEpay("EPAY-EXACT", "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.Equal(t, 750000, getAffRebateTestUser(t, 652).Quota)
+	assert.Equal(t, 60000, getAffRebateTestUser(t, 651).AffQuota, "10%% of 6 / 5 = $1.2 paid, not of the $1.5 credited")
+
+	// An administrator completing a discounted order gives the same rebate, once.
+	order := createEpayTestOrder(t, 652, "EPAY-DISCOUNT-MANUAL", PaymentProviderEpay, common.TopUpStatusPending)
+	order.Money = 5
+	require.NoError(t, DB.Save(&order).Error)
+	for range 2 {
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+		assert.Equal(t, 1750000, getAffRebateTestUser(t, 652).Quota)
+		assert.Equal(t, 110000, getAffRebateTestUser(t, 651).AffQuota, "10%% of the $1 paid, not of the $2 credited")
+	}
 }
