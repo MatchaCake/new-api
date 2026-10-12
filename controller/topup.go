@@ -592,6 +592,10 @@ func checkedTopUpQuantity(c *gin.Context, userID int, amount, minimum int64) (to
 	return q, true
 }
 
+// epayTopUpOrderName is the product name shown on the Epay cashier page.
+// Fork-specific: 抹茶公益站 labels every top-up order as a sponsorship.
+const epayTopUpOrderName = "抹茶公益站赞助"
+
 func RequestEpay(c *gin.Context) {
 	if !isPaymentComplianceConfirmed() {
 		paymentError(c, common.NewMessage("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them."))
@@ -649,7 +653,7 @@ func RequestEpay(c *gin.Context) {
 	uri, params, err := startEpayPurchase(c.Request.Context(), client, &epay.PurchaseArgs{
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,
-		Name:           fmt.Sprintf("TUC%d", req.Amount),
+		Name:           epayTopUpOrderName,
 		Money:          strconv.FormatFloat(payMoney, 'f', 2, 64),
 		Device:         epay.PC,
 		NotifyUrl:      notifyUrl,
