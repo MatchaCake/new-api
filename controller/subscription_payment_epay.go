@@ -110,7 +110,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		ReturnUrl:      returnUrl,
 	}, c.ClientIP(), operation_setting.GetPaymentSetting().EpaySkipCreateResponseVerify)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Epay subscription failed to start payment user_id=%d trade_no=%s payment_method=%s plan_id=%d error=%q", userId, tradeNo, req.PaymentMethod, plan.Id, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Epay subscription failed to start payment user_id=%d trade_no=%s payment_method=%s plan_id=%d error=%q", userId, tradeNo, req.PaymentMethod, plan.Id, epayStartErrorText(err)))
 		if !errors.Is(err, errEpayCreateOutcomeUncertain) {
 			_ = model.ExpireSubscriptionOrder(tradeNo, model.PaymentProviderEpay)
 		}
@@ -152,7 +152,7 @@ func SubscriptionEpayNotify(c *gin.Context) {
 		return
 	}
 
-	client := GetEpayClient()
+	client := getEpayService()
 	if client == nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
@@ -162,7 +162,7 @@ func SubscriptionEpayNotify(c *gin.Context) {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
-	if !epayCallbackPartnerMatches(client, params) {
+	if !epayServicePartnerMatches(client, params) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
@@ -175,6 +175,10 @@ func SubscriptionEpayNotify(c *gin.Context) {
 
 	LockOrder(verifyInfo.ServiceTradeNo)
 	defer UnlockOrder(verifyInfo.ServiceTradeNo)
+	if order := model.GetSubscriptionOrderByTradeNo(verifyInfo.ServiceTradeNo); order != nil && epayV2AmountMismatch(order.Money, verifyInfo.Money) {
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
 
 	if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
 		_, _ = c.Writer.Write([]byte("fail"))
@@ -218,7 +222,7 @@ func SubscriptionEpayReturn(c *gin.Context) {
 		return
 	}
 
-	client := GetEpayClient()
+	client := getEpayService()
 	if client == nil {
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
@@ -228,7 +232,7 @@ func SubscriptionEpayReturn(c *gin.Context) {
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
 	}
-	if !epayCallbackPartnerMatches(client, params) {
+	if !epayServicePartnerMatches(client, params) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
 		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 		return
@@ -236,6 +240,10 @@ func SubscriptionEpayReturn(c *gin.Context) {
 	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
 		LockOrder(verifyInfo.ServiceTradeNo)
 		defer UnlockOrder(verifyInfo.ServiceTradeNo)
+		if order := model.GetSubscriptionOrderByTradeNo(verifyInfo.ServiceTradeNo); order != nil && epayV2AmountMismatch(order.Money, verifyInfo.Money) {
+			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
+			return
+		}
 		if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
 			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 			return
