@@ -28,7 +28,7 @@ import (
 type Channel struct {
 	Id                 int     `json:"id"`
 	Type               int     `json:"type" gorm:"default:0"`
-	Key                string  `json:"key" gorm:"not null"`
+	Key                string  `json:"key" gorm:"not null;serializer:matcha_channel_key"` // fork: encrypted at rest, see matcha_channel_key_crypto.go
 	OpenAIOrganization *string `json:"openai_organization"`
 	TestModel          *string `json:"test_model"`
 	Status             int     `json:"status" gorm:"default:1"`
@@ -452,9 +452,10 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 }
 
 func ApplyChannelSearchFilter(query *gorm.DB, keyword, model string, tagMode bool) *gorm.DB {
-	condition := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
+	keyCond, keyArg := channelKeySearchCondition(keyword) // fork: keys may be encrypted
+	condition := "(id = ? OR name LIKE ? OR " + keyCond + " OR base_url LIKE ?) AND models LIKE ?"
 	pattern := "%" + keyword + "%"
-	matches := query.Session(&gorm.Session{}).Where(condition, common.String2Int(keyword), pattern, keyword, pattern, "%"+model+"%")
+	matches := query.Session(&gorm.Session{}).Where(condition, common.String2Int(keyword), pattern, keyArg, pattern, "%"+model+"%")
 	if !tagMode {
 		return matches
 	}
