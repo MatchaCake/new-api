@@ -571,7 +571,6 @@ func HardDeleteUserById(id int) (int64, error) {
 
 func inviteUser(inviterId int) error {
 	result := DB.Model(&User{}).Where("id = ?", inviterId).Updates(map[string]any{
-		"aff_count":   gorm.Expr("aff_count + ?", 1),
 		"aff_quota":   gorm.Expr("aff_quota + ?", common.QuotaForInviter),
 		"aff_history": gorm.Expr("aff_history + ?", common.QuotaForInviter),
 	})
@@ -582,6 +581,13 @@ func inviteUser(inviterId int) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// countInvitee adds one to the inviter's aff_count. It runs for every user
+// stored with an inviter_id, whether or not an invitation reward is paid
+// (fork: the count used to move only when QuotaForInviter > 0).
+func countInvitee(inviterId int) error {
+	return DB.Model(&User{}).Where("id = ?", inviterId).Update("aff_count", gorm.Expr("aff_count + ?", 1)).Error
 }
 
 func (user *User) TransferAffQuotaToQuota(quota int) error {
@@ -728,6 +734,9 @@ func (user *User) finishInsert(inviterId int) {
 			_ = inviteUser(inviterId)
 		}
 	}
+	if inviterId != 0 {
+		_ = countInvitee(inviterId)
+	}
 }
 
 func (user *User) FinishInsert(inviterId int) {
@@ -783,6 +792,9 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 			RecordLog(inviterId, LogTypeSystem, common.NewMessage("Bonus for inviting a user {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForInviter)}))
 			_ = inviteUser(inviterId)
 		}
+	}
+	if inviterId != 0 {
+		_ = countInvitee(inviterId)
 	}
 }
 
