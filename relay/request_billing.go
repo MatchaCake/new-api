@@ -36,6 +36,9 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		}
 	}
 
+	if apiErr := service.MatchaCheckRequestURLCount(meta.Files); apiErr != nil { // fork
+		return apiErr
+	}
 	tokens, err := service.EstimateRequestToken(c, meta, info)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
