@@ -13,6 +13,7 @@ func BodyStorageCleanup() gin.HandlerFunc {
 		defer func() {
 			// 请求结束后清理存储
 			common.CleanupBodyStorage(c)
+			common.RemoveMultipartForms(c) // fork: temporary files of parsed forms
 
 			// 清理文件缓存（URL 下载的文件等）
 			service.CleanupFileSources(c)
