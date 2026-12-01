@@ -4,5 +4,7 @@
   "Invitation Top-Up Rebate (%)": "Commission de parrainage sur recharge (%)",
   "Percentage of each paid top-up by an invited user that is credited to their direct inviter's invitation quota (transferable to balance, not withdrawable). Redemption codes are excluded; set 0 to disable.": "Pourcentage de chaque recharge payée par un utilisateur invité crédité au quota d'invitation de son parrain direct (transférable vers le solde, non retirable). Les codes d'échange sont exclus ; 0 pour désactiver.",
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "Recevez une part en crédit du site à chaque paiement en ligne d'un ami inscrit via votre lien de parrainage. Transférez vos récompenses vers votre solde à tout moment.",
-  "Transferable": "Transférable"
+  "Transferable": "Transférable",
+  "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})",
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
 }
