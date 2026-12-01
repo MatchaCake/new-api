@@ -32,7 +32,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
-	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, common.TruncateForLog(message, 512))) // fork: bounded, may carry a model name
 }
 
 // invalidRequestStatus is the status of a request whose body could not be
@@ -51,5 +51,5 @@ func abortWithMidjourneyMessage(c *gin.Context, statusCode int, code int, descri
 		"code":        code,
 	})
 	c.Abort()
-	logger.LogError(c.Request.Context(), description)
+	logger.LogError(c.Request.Context(), common.TruncateForLog(description, 512)) // fork
 }
