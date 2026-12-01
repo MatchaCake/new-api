@@ -4,5 +4,7 @@
   "Invitation Top-Up Rebate (%)": "邀请充值返佣比例（%）",
   "Percentage of each paid top-up by an invited user that is credited to their direct inviter's invitation quota (transferable to balance, not withdrawable). Redemption codes are excluded; set 0 to disable.": "被邀请用户每次在线充值到账后，按此比例计入其直接邀请人的邀请额度（可划转到余额，不可提现）。兑换码不计；设为 0 关闭。",
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "好友通过推荐链接注册后，每次在线支付赞助，您可获得一定比例的站内额度返佣。",
-  "Transferable": "可划转额度"
+  "Transferable": "可划转额度",
+  "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "新人体验包赠送 {{quota}}（订单 {{trade_no}}，实付 {{amount}} 元，本单合计到账 {{total}}）",
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "新人体验包订单 {{trade_no}} 按实付金额到账，未赠送（原因：{{reason}}）"
 }
