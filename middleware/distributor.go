@@ -155,7 +155,7 @@ func noAvailableChannelMessage(c *gin.Context, group, modelName, messageID strin
 				}
 			}
 		}
-		logger.LogWarn(c, common.LogText("task_plugin subsystem=distribution event=no_available_channel group=%q model=%q plugins=%q reason=no_eligible_channel", group, modelName, strings.Join(keys, ",")))
+		logger.LogWarn(c, common.LogText("task_plugin subsystem=distribution event=no_available_channel group=%q model=%q plugins=%q reason=no_eligible_channel", group, common.TruncateForLog(modelName, 256), strings.Join(keys, ","))) // fork: bounded model name
 		if messageID == i18n.MsgDistributorNoAvailableChannel {
 			messageID = i18n.MsgDistributorNoAvailableChannelTaskPlugin
 		}

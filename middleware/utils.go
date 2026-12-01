@@ -31,7 +31,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
-	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, common.TruncateForLog(message, 512))) // fork: bounded, may carry a model name
 }
 
 // abortTokenAuthMessage aborts a TokenAuth 401/403 failure first, then lets a
@@ -72,5 +72,5 @@ func abortWithMidjourneyMessage(c *gin.Context, statusCode int, code int, descri
 		"code":        code,
 	})
 	c.Abort()
-	logger.LogError(c.Request.Context(), description)
+	logger.LogError(c.Request.Context(), common.TruncateForLog(description, 512)) // fork
 }
