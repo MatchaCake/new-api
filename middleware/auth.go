@@ -653,7 +653,7 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
-		c.Next()
+		matchaAdmitModelRequest(c) // fork: c.Next() after the checks in matcha_model_request_gate.go
 	}
 }
 
