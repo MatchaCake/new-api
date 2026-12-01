@@ -28,6 +28,11 @@ func matchaAdmitModelRequest(c *gin.Context) {
 	if rejectUnfundedModelRequest(c) {
 		return
 	}
+	release, ok := acquireModelRequestSlot(c)
+	if !ok {
+		return
+	}
+	defer release()
 	c.Next()
 }
 
