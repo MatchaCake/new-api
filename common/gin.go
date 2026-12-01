@@ -402,6 +402,7 @@ func ParseMultipartFormReusable(c *gin.Context) (*multipart.Form, error) {
 	if err != nil {
 		return nil, err
 	}
+	trackMultipartForm(c, form) // fork: removed when the request ends, see matcha_multipart_cleanup.go
 
 	// Reset request body
 	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
