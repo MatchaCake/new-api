@@ -381,6 +381,10 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	// Fork: first-payment trial pack (matcha_trial_pack.go).
+	if err := DB.AutoMigrate(&MatchaTrialPackOrder{}); err != nil {
+		return err
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}

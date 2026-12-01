@@ -306,6 +306,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	var quotaToAdd int
 	topUp := &TopUp{}
 	var rebate *inviterTopUpRebate
+	var trialPack *trialPackSettlement // fork: matcha_trial_pack.go
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
 			return ErrTopUpNotFound
@@ -337,6 +338,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		}
 		var settleErr error
 		rebate, settleErr = settleTopUpQuota(tx, topUp, quotaToAdd, epayPaidQuota(topUp, quotaToAdd), nil)
+		if settleErr != nil {
+			return settleErr
+		}
+		trialPack, settleErr = settleTrialPackTx(tx, topUp, quotaToAdd)
 		return settleErr
 	})
 	if err != nil {
@@ -353,6 +358,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
 	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
 	rebate.record()
+	trialPack.record(callerIp, topUp.PaymentMethod)
 	return false, nil
 }
 
@@ -590,6 +596,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var paymentMethod string
 
 	var rebate *inviterTopUpRebate
+	var trialPack *trialPackSettlement // fork: matcha_trial_pack.go
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
 		// 行级锁，避免并发补单
@@ -639,6 +646,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		if rebate, settleErr = settleTopUpQuota(tx, topUp, quotaToAdd, rebateBase, nil); settleErr != nil {
 			return settleErr
 		}
+		if trialPack, settleErr = settleTrialPackTx(tx, topUp, quotaToAdd); settleErr != nil {
+			return settleErr
+		}
 
 		userId = topUp.UserId
 		payMoney = topUp.Money
@@ -654,6 +664,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	syncCreditUserQuotaCache(userId, quotaToAdd, common.LogText("manual topup"))
 	RecordTopupLog(userId, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)}), callerIp, paymentMethod, "admin")
 	rebate.record()
+	trialPack.record(callerIp, paymentMethod)
 	return nil
 }
 func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {

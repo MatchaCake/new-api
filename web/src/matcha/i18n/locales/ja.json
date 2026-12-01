@@ -4,5 +4,7 @@
   "Invitation Top-Up Rebate (%)": "招待チャージリベート率（%）",
   "Percentage of each paid top-up by an invited user that is credited to their direct inviter's invitation quota (transferable to balance, not withdrawable). Redemption codes are excluded; set 0 to disable.": "招待されたユーザーのオンラインチャージごとに、この割合を直接の招待者の招待クレジットに加算します（残高へ振替可、出金不可）。引換コードは対象外。0 で無効。",
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "紹介リンクから登録した友人がオンライン決済で支援するたびに、一定割合のサイト内クレジットを獲得できます。報酬はいつでも残高へ振り替えられます。",
-  "Transferable": "振替可能"
+  "Transferable": "振替可能",
+  "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})",
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
 }
