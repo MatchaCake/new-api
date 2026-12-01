@@ -131,6 +131,7 @@ func GetTopUpInfo(c *gin.Context) {
 		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
 		"topup_link":              common.TopUpLink,
 	}
+	addTrialPackInfo(c, data) // fork: matcha_trial_pack.go
 	common.ApiSuccess(c, data)
 }
 
