@@ -45,6 +45,7 @@ func SetUpLogger(server *gin.Engine) {
 				// with ?key=.
 				path = param.Request.URL.Path
 			}
+			path = common.TruncateForLog(path, 1024) // fork: a model name can make the path long
 			return fmt.Sprintf("[GIN] %s | %s | %s | %3d | %13v | %15s | %7s %s\n",
 				param.TimeStamp.Format("2006/01/02 - 15:04:05"),
 				tag,
