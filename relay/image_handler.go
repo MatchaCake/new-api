@@ -232,6 +232,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		imageN = common.QuotaRound(count)
 	}
 
+	usageEstimated := matchaEstimateMissingImageUsage(c, info, usage.(*dto.Usage), imageN) // fork
 	if usage.(*dto.Usage).TotalTokens == 0 {
 		usage.(*dto.Usage).TotalTokens = 1
 	}
@@ -254,6 +255,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 	if imageN > 0 {
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
+	}
+
+	if usageEstimated { // fork
+		logContent = append(logContent, common.NewMessage(MatchaEstimatedImageUsageNote))
 	}
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
