@@ -229,6 +229,9 @@ func walletTransferAllowanceTx(tx *gorm.DB, userId int, balance int, dailyLimitQ
 // GetWalletTransferAllowance reports the account's current allowance without
 // changing anything.
 func GetWalletTransferAllowance(userId int, limits WalletTransferLimits) (WalletTransferAllowance, error) {
+	if !walletTransferModeSupported() {
+		return WalletTransferAllowance{}, ErrWalletTransferUnavailable
+	}
 	var user User
 	if err := DB.Select("id", "quota").Where("id = ?", userId).First(&user).Error; err != nil {
 		return WalletTransferAllowance{}, err
@@ -257,10 +260,6 @@ func sameWalletTransferRequest(t *MatchaWalletTransfer, quota int, destination s
 // transaction after the balance was debited; an error rolls everything back.
 var walletTransferTestHookAfterDebit func(tx *gorm.DB) error
 
-// walletTransferTestHookAfterCommit, when set by tests, runs after the
-// debiting transaction committed and before the quota cache is dropped.
-var walletTransferTestHookAfterCommit func()
-
 // walletTransferCheck applies the balance, paid-total and daily-limit rules.
 func walletTransferCheck(quota int, balance int, allowance WalletTransferAllowance, limits WalletTransferLimits) error {
 	switch {
@@ -274,57 +273,20 @@ func walletTransferCheck(quota int, balance int, allowance WalletTransferAllowan
 	return nil
 }
 
-// walletTransferPrecheck runs the rules once without the lock.
-func walletTransferPrecheck(userId int, quota int, limits WalletTransferLimits) error {
-	var user User
-	if err := DB.Select("id", "quota", "status").Where("id = ?", userId).First(&user).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrWalletTransferUserUnavailable
-		}
-		return err
-	}
-	if user.Status != common.UserStatusEnabled {
-		return ErrWalletTransferUserUnavailable
-	}
-	allowance, err := walletTransferAllowanceTx(DB, userId, user.Quota, limits.DailyLimitQuota, common.GetTimestamp())
-	if err != nil {
-		return err
-	}
-	return walletTransferCheck(quota, user.Quota, allowance, limits)
-}
-
-// walletTransferNotDebited reports whether the transaction certainly wrote
-// nothing: a replay, or one of the refusals returned from inside it (which
-// rolls it back). Any other error may come from the commit itself.
-func walletTransferNotDebited(err error, replayed bool) bool {
-	if err == nil {
-		return replayed
-	}
-	return errors.Is(err, ErrWalletTransferInsufficient) ||
-		errors.Is(err, ErrWalletTransferExceedsPaid) ||
-		errors.Is(err, ErrWalletTransferDailyLimit) ||
-		errors.Is(err, ErrWalletTransferUserUnavailable)
-}
-
-// dropWalletTransferUserCache deletes the user's cached balance so the next
-// read rebuilds it from the database.
+// walletTransferModeSupported reports whether the database balance is the
+// truth a transfer can debit against.
 //
-// After a cache reservation the cached balance cannot be trusted either way:
-// the key may have expired and been refilled from the database while the
-// transaction ran, so the reservation may be gone (adding the debit again, or
-// trusting the cache, lets the transferred quota be spent a second time) or a
-// refill may already include the debit (applying it again under-counts). Giving
-// a reservation back by adding it to the cache has the same problem in the
-// other direction, so it is never done: the database balance (direct-write
-// mode; batch-update mode is refused above) is the truth for every outcome –
-// committed, rolled back, or unknown. (Like a natural expiry, a drop that lands
-// between another relay request's cache reservation and its database write
-// rebuilds the cache without that one reservation until the next expiry; that
-// is the window upstream already has on every expiry.)
-func dropWalletTransferUserCache(userId int) {
-	if err := invalidateUserCache(userId); err != nil {
-		common.SysError(common.LogText("failed to drop the quota cache after a wallet transfer user_id=%d: %s", userId, err.Error()))
-	}
+//   - Batch-update mode: spending reaches the database late (and is briefly
+//     invisible while a flush is in progress).
+//   - Redis: relay requests authorize against the cached balance, which can
+//     still show quota a transfer already took out of the database (a reader
+//     that loaded the balance before the transfer committed writes it back to
+//     the cache afterwards; review/recheck 2026-12-05, S-1). Then the
+//     transferred quota can be spent a second time.
+//
+// In either mode the feature is off: no record, no cache access, no debit.
+func walletTransferModeSupported() bool {
+	return !common.BatchUpdateEnabled && !common.RedisEnabled
 }
 
 // CreateWalletTransferOut debits quota from the user and records the
@@ -336,10 +298,8 @@ func CreateWalletTransferOut(userId int, quota int, destination string, key stri
 		!ValidWalletTransferKey(key) || limits.DailyLimitQuota <= 0 {
 		return nil, false, ErrWalletTransferInvalid
 	}
-	// In batch-update mode spending reaches the database late (and is briefly
-	// invisible while a flush is in progress), so the database balance cannot
-	// be trusted for a debit that leaves the site. Refuse outright.
-	if common.BatchUpdateEnabled {
+	// Batch-update mode or Redis: refuse outright (walletTransferModeSupported).
+	if !walletTransferModeSupported() {
 		return nil, false, ErrWalletTransferUnavailable
 	}
 	// Fast path for retries: no lock, no debit.
@@ -354,31 +314,6 @@ func CreateWalletTransferOut(userId int, quota int, destination string, key stri
 	transferId, err := newWalletTransferId()
 	if err != nil {
 		return nil, false, err
-	}
-
-	// With Redis, relay pre-consumption reserves from the cached balance
-	// before the database sees it. Reserve there first the same way so a
-	// request in flight cannot spend the quota being transferred while the
-	// transaction runs. After a reservation, or a debit that committed or
-	// may have, the cache key is dropped (dropWalletTransferUserCache); the
-	// reservation is never added back.
-	cacheReserved := false
-	if common.RedisEnabled {
-		// Refuse what is refused anyway before touching the cache, so a
-		// request that cannot succeed never reserves (and never makes the
-		// key be dropped). Rechecked under the lock below.
-		if err := walletTransferPrecheck(userId, quota, limits); err != nil {
-			return nil, false, err
-		}
-		res, cerr := cacheTryReserveUserQuota(userId, int64(quota))
-		switch {
-		case cerr != nil:
-			return nil, false, cerr
-		case res == cacheQuotaInsufficient:
-			// Refused before anything was written: nothing reserved.
-			return nil, false, ErrWalletTransferInsufficient
-		}
-		cacheReserved = res == cacheQuotaOK
 	}
 
 	var result MatchaWalletTransfer
@@ -441,16 +376,6 @@ func CreateWalletTransferOut(userId int, quota int, destination string, key stri
 		}
 		return tx.Create(&result).Error
 	})
-	if err == nil && !replayed && walletTransferTestHookAfterCommit != nil {
-		walletTransferTestHookAfterCommit()
-	}
-	// Drop the key after a reservation (whatever the outcome) and after any
-	// debit that committed or may have. A missed reservation followed by a
-	// replay or a refusal returned from inside the transaction (rolled back)
-	// touched neither the cache nor the balance.
-	if common.RedisEnabled && (cacheReserved || !walletTransferNotDebited(err, replayed)) {
-		dropWalletTransferUserCache(userId)
-	}
 	if err != nil || replayed {
 		if err != nil {
 			// A unique-index conflict means a concurrent request with the same
