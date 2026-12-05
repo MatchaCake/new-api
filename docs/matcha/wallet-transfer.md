@@ -1,0 +1,144 @@
+# Wallet transfer-out (fork-only)
+
+Lets a signed-in user move part of the wallet balance they **paid for** to an
+allow-listed partner service. Today the only destination is `matcha-camera`
+(Matcha Camera points). Off by default; while off the site behaves exactly as
+before (the two new endpoints answer `wallet_transfer_disabled` without reading
+the request, and nothing is written; the only other difference is one new,
+empty table `matcha_wallet_transfers`).
+
+The site only debits quota and signs a receipt. What a transfer is worth at the
+destination (the exchange rate) is decided by the destination, not here.
+
+## Endpoints
+
+Both need a real sign-in session (web cookie or the login JWT as
+`Authorization: Bearer`). Personal access tokens are refused whatever their
+scopes. Both answer HTTP 200 with `{"success", "message", "code", "data"}`.
+
+### `POST /api/user/self/wallet/transfer-out`
+
+```json
+{"quota": 2500000, "destination": "matcha-camera", "idempotency_key": "cam-6f1c0d2e9a7b4c55"}
+```
+
+- `quota`: positive JSON integer, in quota units (`quota_per_unit` quota = 1 USD;
+  500000 on a default install). Strings and fractions are refused.
+- `idempotency_key`: 16–64 characters of `A-Z a-z 0-9 _ -`, chosen by the caller,
+  unique per user. Sending the same key again returns the first transfer
+  (`replayed: true`) and debits nothing; the same key with a different amount or
+  destination is refused.
+
+Success:
+
+```json
+{"success": true, "message": "", "data": {
+  "transfer_id": "wt_…", "idempotency_key": "…", "destination": "matcha-camera",
+  "quota": 2500000, "quota_per_unit": 500000, "created_at": 1764900000,
+  "replayed": false,
+  "receipt": "{\"v\":1,\"kid\":\"…\",\"transfer_id\":\"wt_…\",\"user_id\":42,\"destination\":\"matcha-camera\",\"idempotency_key\":\"…\",\"quota\":2500000,\"quota_per_unit\":500000,\"created_at\":1764900000}",
+  "signature": "<base64 Ed25519 signature>"}}
+```
+
+Refusals (`success: false`, `code`):
+
+| code | meaning |
+|---|---|
+| `wallet_transfer_disabled` | switched off, options invalid, no signing key configured, or the site runs with `BATCH_UPDATE_ENABLED` (spending reaches the database late there, so transfers are never allowed) |
+| `wallet_transfer_invalid_request` | bad JSON, unknown field, bad amount or key |
+| `wallet_transfer_destination_not_allowed` | destination not on the allow list |
+| `wallet_transfer_insufficient_balance` | balance too low (`data.available_quota`) |
+| `wallet_transfer_exceeds_paid` | more than the paid-for allowance (`data.available_quota`) |
+| `wallet_transfer_daily_limit` | per-account daily limit reached (`data.available_quota`) |
+| `wallet_transfer_idempotency_conflict` | key already used for a different transfer |
+| `wallet_transfer_failed` | anything else (nothing was debited unless a later query finds the key) |
+
+### `GET /api/user/self/wallet/transfers/:idempotency_key`
+
+Returns the caller's transfer made with that key, in the same shape as a
+success above (`replayed: true`), or `wallet_transfer_not_found`. Callers that
+timed out use it to learn whether the transfer happened. Transfers stay readable
+after the feature is switched off, as long as the signing key is configured.
+
+## Money rules
+
+All in one database transaction, after locking the user row (`SELECT … FOR
+UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
+
+1. the key is not used yet (otherwise: replay);
+2. balance ≥ amount (with Redis, the amount is first reserved from the cached
+   balance exactly like a relay request and given back if the transaction does
+   not commit; after commit a cache that missed is corrected like an
+   administrator adjustment);
+3. amount ≤ **paid total − already transferred**;
+4. amount ≤ daily limit − transferred today (UTC+8 day);
+5. `UPDATE users SET quota = quota - amount WHERE id = ? AND quota >= amount`
+   (the predicate alone keeps the balance from going negative);
+6. insert the transfer row (`UNIQUE(user_id, idempotency_key)`, `UNIQUE(transfer_id)`).
+
+A wallet log line ("Transferred $x to Matcha Camera (transfer wt_…)", type
+"manage") is written after commit.
+
+**Paid total** = quota credited by the user's successful `top_ups` rows,
+computed the same way settlement credits them: Stripe `money × quota_per_unit`,
+Creem `amount`, everything else (Epay, Waffo, legacy rows) `amount ×
+quota_per_unit`. Not counted: redemption codes, check-in, invitation rewards and
+rebates, administrator quota changes, the trial pack's bonus (its top-up row
+records only the paid part), subscriptions (their rows have amount 0) and
+unpaid/failed orders. Known edges: a top-up bought with an amount discount
+counts at its full credited amount; the rule does not track which quota was
+spent first, so a user who spent their paid quota and later received free quota
+can still transfer up to their paid total.
+
+## Options (`PUT /api/option/`)
+
+| key | default | meaning |
+|---|---|---|
+| `matcha_wallet_transfer.enabled` | `false` | master switch |
+| `matcha_wallet_transfer.daily_limit` | `50` | whole USD per account per UTC+8 day (1–1000; anything else counts as off) |
+| `matcha_wallet_transfer.destinations` | `matcha-camera` | comma-separated allow list; only `matcha-camera` is recognised |
+
+## Signing key
+
+Receipts are signed with Ed25519 over `"matcha-wallet-transfer-v1\n" + receipt`.
+The private key never goes into the database, the options or the repository.
+
+Generate (on the server that runs the site, into a directory only it can read):
+
+```sh
+umask 077
+openssl genpkey -algorithm ed25519 -out wallet-transfer-signing.pem
+openssl pkey -in wallet-transfer-signing.pem -pubout -out wallet-transfer-signing.pub.pem   # give this to the destination
+```
+
+Configure one of:
+
+- `MATCHA_WALLET_TRANSFER_SIGNING_KEY_FILE=/path/inside/container/wallet-transfer-signing.pem` (mount the file read-only), or
+- `MATCHA_WALLET_TRANSFER_SIGNING_KEY=<the PEM text, or the 32-byte seed in base64>`.
+
+The key is read once at startup; a missing or unreadable key keeps the feature
+off (logged without key material). `kid` in each receipt is the first 8 bytes of
+SHA-256 of the raw public key, in hex, so destinations can hold more than one
+public key while rotating.
+
+## Verifying a receipt (destination side)
+
+1. Verify the signature over the exact `receipt` string (with the prefix above)
+   with a configured public key; reject otherwise.
+2. Parse the receipt; check `v == 1`, `destination`, `quota_per_unit` equals the
+   value the destination expects, and that `user_id` is the account that
+   signed in.
+3. Credit at most once per `transfer_id` (unique index on the destination side).
+
+## Tests
+
+`model/matcha_wallet_transfer_test.go`, `controller/matcha_wallet_transfer_test.go`,
+`middleware/matcha_wallet_transfer_routes_test.go`. The race tests run on an
+in-process multi-connection SQLite file; to run them on throwaway PostgreSQL and
+MySQL servers too:
+
+```sh
+MATCHA_TEST_POSTGRES_DSN='host=127.0.0.1 port=55432 user=postgres password=… dbname=wt sslmode=disable' \
+MATCHA_TEST_MYSQL_DSN='root:…@tcp(127.0.0.1:53306)/wt?charset=utf8mb4&parseTime=True&loc=Local' \
+go test -count=1 -run WalletTransferRacesOn ./model/
+```

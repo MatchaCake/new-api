@@ -6,5 +6,6 @@
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.",
   "Transferable": "Transferable",
   "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid CNY {{amount}}, total credited {{total}})",
-  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})",
+  "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})": "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})"
 }

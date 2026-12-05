@@ -1,0 +1,261 @@
+package controller
+
+import (
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// Fork tests for the wallet transfer-out endpoints, through the real handlers.
+
+const wtCtlUSD = 500000
+
+func setWalletTransferOptionsForTest(t *testing.T, values map[string]string) {
+	t.Helper()
+	require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("matcha_wallet_transfer"), values))
+}
+
+// setupWalletTransferControllerTest leaves the feature at its defaults (off,
+// no key) and returns the database.
+func setupWalletTransferControllerTest(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.MatchaWalletTransfer{}))
+	oldQuotaPerUnit := common.QuotaPerUnit
+	old := operation_setting.GetMatchaWalletTransferSetting()
+	t.Cleanup(func() {
+		common.QuotaPerUnit = oldQuotaPerUnit
+		setWalletTransferOptionsForTest(t, map[string]string{
+			"enabled": strconv.FormatBool(old.Enabled), "daily_limit": strconv.Itoa(old.DailyLimit), "destinations": old.Destinations,
+		})
+		model.SetWalletTransferSigningKey(nil)
+	})
+	common.QuotaPerUnit = wtCtlUSD
+	model.SetWalletTransferSigningKey(nil)
+	return db
+}
+
+func enableWalletTransfer(t *testing.T) ed25519.PublicKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	model.SetWalletTransferSigningKey(priv)
+	setWalletTransferOptionsForTest(t, map[string]string{"enabled": "true", "daily_limit": "50", "destinations": "matcha-camera"})
+	return pub
+}
+
+func wtCtlUser(t *testing.T, db *gorm.DB, id int, balance int, paidUSD int64) {
+	t.Helper()
+	require.NoError(t, db.Create(&model.User{Id: id, Username: "wt" + strconv.Itoa(id), AffCode: "wtaff" + strconv.Itoa(id),
+		Status: common.UserStatusEnabled, Quota: balance}).Error)
+	if paidUSD > 0 {
+		require.NoError(t, db.Create(&model.TopUp{UserId: id, Amount: paidUSD, Money: float64(paidUSD) * 7, TradeNo: "USR" + strconv.Itoa(id),
+			PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Error)
+	}
+}
+
+type wtResp struct {
+	Success bool           `json:"success"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Data    map[string]any `json:"data"`
+}
+
+func wtCall(t *testing.T, method string, userId int, body string, key string) (wtResp, string) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	if method == http.MethodPost {
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/self/wallet/transfer-out", strings.NewReader(body))
+		c.Set("id", userId)
+		WalletTransferOut(c)
+	} else {
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/user/self/wallet/transfers/"+url.PathEscape(key), nil)
+		c.Params = gin.Params{{Key: "idempotency_key", Value: key}}
+		c.Set("id", userId)
+		GetWalletTransfer(c)
+	}
+	require.Equal(t, http.StatusOK, w.Code)
+	var r wtResp
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &r), w.Body.String())
+	return r, w.Body.String()
+}
+
+func wtBody(quota int, key string) string {
+	return `{"quota":` + strconv.Itoa(quota) + `,"destination":"matcha-camera","idempotency_key":"` + key + `"}`
+}
+
+func wtQuota(t *testing.T, db *gorm.DB, id int) int {
+	t.Helper()
+	var u model.User
+	require.NoError(t, db.Select("quota").First(&u, id).Error)
+	return u.Quota
+}
+
+func wtCount(t *testing.T, db *gorm.DB, table string) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Table(table).Count(&n).Error)
+	return n
+}
+
+const wtCtlKey = "camera-0123456789abcdef"
+
+// Switched off (the default), the endpoints answer "disabled" before looking
+// at the request and write nothing anywhere.
+func TestWalletTransferOffHasNoSideEffects(t *testing.T) {
+	db := setupWalletTransferControllerTest(t)
+	wtCtlUser(t, db, 1, 10*wtCtlUSD, 10)
+	before := map[string]int64{"users": wtCount(t, db, "users"), "logs": wtCount(t, db, "logs"), "top_ups": wtCount(t, db, "top_ups")}
+
+	check := func(label string) {
+		t.Helper()
+		for _, body := range []string{wtBody(wtCtlUSD, wtCtlKey), "not json", `{"quota":-1}`, ""} {
+			r, raw := wtCall(t, http.MethodPost, 1, body, "")
+			assert.Equal(t, "wallet_transfer_disabled", r.Code, label+": "+raw)
+			assert.False(t, r.Success)
+			assert.Nil(t, r.Data)
+		}
+		for _, key := range []string{wtCtlKey, "bad key"} {
+			r, raw := wtCall(t, http.MethodGet, 1, "", key)
+			assert.Equal(t, "wallet_transfer_disabled", r.Code, label+": "+raw)
+		}
+		assert.Equal(t, 10*wtCtlUSD, wtQuota(t, db, 1), label)
+		assert.Equal(t, int64(0), wtCount(t, db, "matcha_wallet_transfers"), label)
+		for table, n := range before {
+			assert.Equal(t, n, wtCount(t, db, table), label+" "+table)
+		}
+	}
+	check("defaults")
+
+	// Option on but no signing key: still off.
+	setWalletTransferOptionsForTest(t, map[string]string{"enabled": "true"})
+	check("no key")
+
+	// Key loaded but option off: still off.
+	setWalletTransferOptionsForTest(t, map[string]string{"enabled": "false"})
+	_, priv, _ := ed25519.GenerateKey(nil)
+	model.SetWalletTransferSigningKey(priv)
+	check("option off")
+
+	// Invalid options count as off.
+	for _, bad := range []map[string]string{
+		{"enabled": "true", "daily_limit": "0"},
+		{"enabled": "true", "daily_limit": "1001"},
+		{"enabled": "true", "daily_limit": "50", "destinations": "somewhere-else"},
+		{"enabled": "true", "daily_limit": "50", "destinations": ""},
+	} {
+		setWalletTransferOptionsForTest(t, bad)
+		check("invalid options")
+	}
+}
+
+func TestWalletTransferEndpointsHappyPathReplayAndQuery(t *testing.T) {
+	db := setupWalletTransferControllerTest(t)
+	pub := enableWalletTransfer(t)
+	wtCtlUser(t, db, 2, 10*wtCtlUSD, 10)
+
+	r, raw := wtCall(t, http.MethodPost, 2, wtBody(3*wtCtlUSD, wtCtlKey), "")
+	require.True(t, r.Success, raw)
+	assert.Equal(t, false, r.Data["replayed"])
+	assert.EqualValues(t, 3*wtCtlUSD, r.Data["quota"])
+	assert.EqualValues(t, wtCtlUSD, r.Data["quota_per_unit"])
+	receipt, sig := r.Data["receipt"].(string), r.Data["signature"].(string)
+	assert.True(t, model.VerifyWalletTransferReceipt(pub, receipt, sig))
+	var rec model.WalletTransferReceipt
+	require.NoError(t, json.Unmarshal([]byte(receipt), &rec))
+	assert.Equal(t, 2, rec.UserId)
+	assert.Equal(t, r.Data["transfer_id"], rec.TransferId)
+	assert.Equal(t, 7*wtCtlUSD, wtQuota(t, db, 2))
+
+	// Retry with the same key: same receipt, no second debit.
+	r2, raw := wtCall(t, http.MethodPost, 2, wtBody(3*wtCtlUSD, wtCtlKey), "")
+	require.True(t, r2.Success, raw)
+	assert.Equal(t, true, r2.Data["replayed"])
+	assert.Equal(t, receipt, r2.Data["receipt"])
+	assert.Equal(t, sig, r2.Data["signature"])
+	assert.Equal(t, 7*wtCtlUSD, wtQuota(t, db, 2))
+
+	// Query by key returns the same receipt; another user cannot see it.
+	q, raw := wtCall(t, http.MethodGet, 2, "", wtCtlKey)
+	require.True(t, q.Success, raw)
+	assert.Equal(t, receipt, q.Data["receipt"])
+	wtCtlUser(t, db, 3, 0, 0)
+	q3, _ := wtCall(t, http.MethodGet, 3, "", wtCtlKey)
+	assert.Equal(t, "wallet_transfer_not_found", q3.Code)
+	nf, _ := wtCall(t, http.MethodGet, 2, "", "camera-ffffffffffffffff")
+	assert.Equal(t, "wallet_transfer_not_found", nf.Code)
+
+	// Switched off afterwards: no new transfers, but the existing one stays
+	// readable so a caller that timed out can still settle it.
+	setWalletTransferOptionsForTest(t, map[string]string{"enabled": "false"})
+	off, _ := wtCall(t, http.MethodPost, 2, wtBody(wtCtlUSD, "camera-1111111111111111"), "")
+	assert.Equal(t, "wallet_transfer_disabled", off.Code)
+	q, raw = wtCall(t, http.MethodGet, 2, "", wtCtlKey)
+	require.True(t, q.Success, raw)
+	assert.Equal(t, receipt, q.Data["receipt"])
+	nf, _ = wtCall(t, http.MethodGet, 2, "", "camera-ffffffffffffffff")
+	assert.Equal(t, "wallet_transfer_disabled", nf.Code)
+	assert.Equal(t, 7*wtCtlUSD, wtQuota(t, db, 2))
+}
+
+func TestWalletTransferEndpointRefusals(t *testing.T) {
+	db := setupWalletTransferControllerTest(t)
+	enableWalletTransfer(t)
+	setWalletTransferOptionsForTest(t, map[string]string{"daily_limit": "5"})
+	wtCtlUser(t, db, 4, 20*wtCtlUSD, 3) // $20 balance, $3 paid
+
+	for _, body := range []string{
+		"not json",
+		`{"quota":1.5,"destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `"}`,
+		`{"quota":"100","destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `"}`,
+		`{"quota":0,"destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `"}`,
+		`{"quota":100,"destination":"matcha-camera","idempotency_key":"short"}`,
+		`{"quota":100,"destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `","extra":1}`,
+		`{"quota":100,"destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `"}{"quota":5}`,
+		`{"quota":100,"destination":"matcha-camera","idempotency_key":"` + wtCtlKey + `","pad":"` + strings.Repeat("x", 5000) + `"}`,
+	} {
+		r, raw := wtCall(t, http.MethodPost, 4, body, "")
+		assert.Equal(t, "wallet_transfer_invalid_request", r.Code, raw)
+	}
+	r, _ := wtCall(t, http.MethodPost, 4, `{"quota":100,"destination":"elsewhere","idempotency_key":"`+wtCtlKey+`"}`, "")
+	assert.Equal(t, "wallet_transfer_destination_not_allowed", r.Code)
+
+	r, raw := wtCall(t, http.MethodPost, 4, wtBody(3*wtCtlUSD+1, "camera-aaaaaaaaaaaaaaaa"), "")
+	assert.Equal(t, "wallet_transfer_exceeds_paid", r.Code, raw)
+	assert.EqualValues(t, 3*wtCtlUSD, r.Data["available_quota"])
+
+	r, raw = wtCall(t, http.MethodPost, 4, wtBody(2*wtCtlUSD, "camera-bbbbbbbbbbbbbbbb"), "")
+	require.True(t, r.Success, raw)
+	r, _ = wtCall(t, http.MethodPost, 4, wtBody(3*wtCtlUSD, "camera-bbbbbbbbbbbbbbbb"), "")
+	assert.Equal(t, "wallet_transfer_idempotency_conflict", r.Code)
+
+	// Lower the daily limit below what is left of the paid total.
+	setWalletTransferOptionsForTest(t, map[string]string{"daily_limit": "2"})
+	r, _ = wtCall(t, http.MethodPost, 4, wtBody(1, "camera-cccccccccccccccc"), "")
+	assert.Equal(t, "wallet_transfer_daily_limit", r.Code)
+	assert.EqualValues(t, 0, r.Data["available_quota"])
+
+	setWalletTransferOptionsForTest(t, map[string]string{"daily_limit": "50"})
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", 4).Update("quota", 0).Error)
+	r, _ = wtCall(t, http.MethodPost, 4, wtBody(1, "camera-dddddddddddddddd"), "")
+	assert.Equal(t, "wallet_transfer_insufficient_balance", r.Code)
+
+	q, _ := wtCall(t, http.MethodGet, 4, "", "bad key!")
+	assert.Equal(t, "wallet_transfer_invalid_request", q.Code)
+	assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"))
+}
