@@ -6,5 +6,6 @@
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "Получайте долю во внутренних кредитах сайта каждый раз, когда друг, зарегистрированный по вашей реферальной ссылке, платит онлайн. Переводите вознаграждения на баланс в любое время.",
   "Transferable": "Доступно к переводу",
   "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})",
-  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})",
+  "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})": "Переведено {{quota}} в {{destination}} (перевод {{transfer_id}})"
 }
