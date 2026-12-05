@@ -36,15 +36,19 @@ func setupWalletTransferControllerTest(t *testing.T) *gorm.DB {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.MatchaWalletTransfer{}))
 	oldQuotaPerUnit := common.QuotaPerUnit
+	oldPrice := operation_setting.Price
 	old := operation_setting.GetMatchaWalletTransferSetting()
 	t.Cleanup(func() {
 		common.QuotaPerUnit = oldQuotaPerUnit
+		operation_setting.Price = oldPrice
 		setWalletTransferOptionsForTest(t, map[string]string{
 			"enabled": strconv.FormatBool(old.Enabled), "daily_limit": strconv.Itoa(old.DailyLimit), "destinations": old.Destinations,
 		})
 		model.SetWalletTransferSigningKey(nil)
 	})
 	common.QuotaPerUnit = wtCtlUSD
+	// Top-ups below are paid at ¥7 per $1 (the paid-money basis).
+	operation_setting.Price = 7
 	model.SetWalletTransferSigningKey(nil)
 	return db
 }
