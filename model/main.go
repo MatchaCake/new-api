@@ -384,6 +384,10 @@ func migrateDB() error {
 	if err := DB.AutoMigrate(&MatchaTrialPackOrder{}); err != nil {
 		return err
 	}
+	// Fork: wallet transfer-out (matcha_wallet_transfer.go).
+	if err := DB.AutoMigrate(&MatchaWalletTransfer{}); err != nil {
+		return err
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}

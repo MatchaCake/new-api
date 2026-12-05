@@ -6,5 +6,6 @@
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "紹介リンクから登録した友人がオンライン決済で支援するたびに、一定割合のサイト内クレジットを獲得できます。報酬はいつでも残高へ振り替えられます。",
   "Transferable": "振替可能",
   "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})",
-  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})",
+  "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})": "{{quota}} を {{destination}} に移しました（振替番号 {{transfer_id}}）"
 }
