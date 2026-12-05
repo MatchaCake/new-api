@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -27,7 +29,7 @@ import (
 )
 
 // Fork tests for wallet transfer-out (matcha_wallet_transfer.go). One USD is
-// 500000 quota, as on the site.
+// 500000 quota, as on the site; the list price is ¥7 per $1.
 
 const wtUSD = 500000
 
@@ -38,15 +40,23 @@ func setupWalletTransferTest(t *testing.T) ed25519.PublicKey {
 	truncateTables(t)
 	require.NoError(t, DB.AutoMigrate(&MatchaWalletTransfer{}))
 	t.Cleanup(func() { DB.Exec("DELETE FROM matcha_wallet_transfers") })
-	old := common.QuotaPerUnit
-	common.QuotaPerUnit = wtUSD
-	t.Cleanup(func() { common.QuotaPerUnit = old })
+	setWalletTransferTestUnits(t)
 	resetBatchUpdateTestState(t)
 	pub, priv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	setWalletTransferSigningKey(priv)
 	t.Cleanup(func() { setWalletTransferSigningKey(nil) })
 	return pub
+}
+
+// setWalletTransferTestUnits sets $1 = 500000 quota and the Epay list price
+// to ¥7 per $1 for the test.
+func setWalletTransferTestUnits(t *testing.T) {
+	t.Helper()
+	oldUnit, oldPrice := common.QuotaPerUnit, operation_setting.Price
+	common.QuotaPerUnit = wtUSD
+	operation_setting.Price = 7
+	t.Cleanup(func() { common.QuotaPerUnit, operation_setting.Price = oldUnit, oldPrice })
 }
 
 // wtKey makes a valid idempotency key.
@@ -287,7 +297,8 @@ func TestWalletTransferUsesTheRedisReservation(t *testing.T) {
 	assert.ErrorIs(t, err, ErrWalletTransferInsufficient)
 	assert.Equal(t, 3*wtUSD, cached())
 
-	// A failed transaction gives the cache reservation back.
+	// A failed transaction leaves the cache at the database balance (the key is
+	// dropped and rebuilt, never topped up).
 	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { return errors.New("boom") }
 	_, _, err = CreateWalletTransferOut(u.Id, 2*wtUSD, "matcha-camera", wtKey("rd2"), wtLimits)
 	walletTransferTestHookAfterDebit = nil
@@ -299,7 +310,7 @@ func TestWalletTransferUsesTheRedisReservation(t *testing.T) {
 	assert.Equal(t, wtUSD, cached())
 	assert.Equal(t, wtUSD, getUserQuotaFromDB(t, u.Id), "database: $10 - relay $7 (persisted directly) - transfer $2")
 	// A cache that was filled from the old balance while the reservation
-	// missed is corrected after commit.
+	// missed is dropped after commit and rebuilt from the database.
 	w := wtUser(t, 10*wtUSD, 10)
 	require.NoError(t, invalidateUserCache(w.Id))
 	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
@@ -318,6 +329,220 @@ func TestWalletTransferUsesTheRedisReservation(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, replayed)
 	assert.Equal(t, wtUSD, cached())
+}
+
+// S-1 (review 2026-12-05): the user cache key expires (Redis deletes it) after
+// the reservation and another request refills it from the pre-debit balance
+// before the transfer commits. The reservation is gone; trusting the cache
+// after commit let a relay request spend the transferred $4 again and drove
+// the database balance to -$4. The key is now dropped after commit.
+func TestWalletTransferCacheExpiredDuringTransactionIsDroppedAfterCommit(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 10)
+	_, err := GetUserCache(u.Id) // the cache holds $10
+	require.NoError(t, err)
+
+	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
+		// Key expiry, then a concurrent reader refills it with the balance it
+		// sees before this transaction commits ($10).
+		if err := invalidateUserCache(u.Id); err != nil {
+			return err
+		}
+		return populateUserCache(u)
+	}
+	_, replayed, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1"), wtLimits)
+	walletTransferTestHookAfterDebit = nil
+	require.NoError(t, err)
+	require.False(t, replayed)
+
+	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 6*wtUSD, c.Quota, "the cache shows the transfer")
+
+	// A relay request for $10 (only $6 left) is refused; nothing goes negative.
+	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
+	ok, err = TryReserveUserQuota(u.Id, 6*wtUSD)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, 0, getUserQuotaFromDB(t, u.Id))
+}
+
+// S-1 control: without a refill the cache and the database agree.
+func TestWalletTransferCacheMatchesDatabaseWithoutRefill(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 10)
+	_, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1c"), wtLimits)
+	require.NoError(t, err)
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 6*wtUSD, c.Quota)
+	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
+}
+
+// S-1 control: a refill while the key still exists keeps the cached quota.
+func TestWalletTransferCacheRefillWithoutExpiryKeepsReservation(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 10)
+	_, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { return populateUserCache(u) }
+	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1d"), wtLimits)
+	walletTransferTestHookAfterDebit = nil
+	require.NoError(t, err)
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 6*wtUSD, c.Quota)
+}
+
+// The same expiry during a transaction that rolls back: adding the
+// reservation back to the refilled cache would show $14 for a $10 account.
+// The key is dropped instead and rebuilt from the database.
+func TestWalletTransferCacheExpiredDuringRollbackIsNotToppedUp(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 10)
+	_, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
+		if err := invalidateUserCache(u.Id); err != nil {
+			return err
+		}
+		if err := populateUserCache(u); err != nil {
+			return err
+		}
+		return errors.New("boom after debit")
+	}
+	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1r"), wtLimits)
+	walletTransferTestHookAfterDebit = nil
+	require.Error(t, err)
+	assert.Equal(t, 10*wtUSD, getUserQuotaFromDB(t, u.Id))
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 10*wtUSD, c.Quota)
+	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD+1)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, 10*wtUSD, getUserQuotaFromDB(t, u.Id))
+}
+
+// With Redis, a transfer refused by the rules never reserves from the cache
+// and never deletes the key (a refusal costs nothing in cache rebuilds).
+func TestWalletTransferRefusalLeavesTheCacheAlone(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 2)
+	_, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	debits := 0
+	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { debits++; return nil }
+	_, _, err = CreateWalletTransferOut(u.Id, 3*wtUSD, "matcha-camera", wtKey("pre1"), wtLimits)
+	assert.ErrorIs(t, err, ErrWalletTransferExceedsPaid)
+	_, _, err = CreateWalletTransferOut(u.Id, wtUSD, "matcha-camera", wtKey("pre2"), WalletTransferLimits{DailyLimitQuota: wtUSD - 1})
+	assert.ErrorIs(t, err, ErrWalletTransferDailyLimit)
+	walletTransferTestHookAfterDebit = nil
+	assert.Zero(t, debits, "refused before any debit")
+	n, err := common.RDB.Exists(context.Background(), getUserCacheKey(u.Id)).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n, "the cache key was not dropped")
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 10*wtUSD, c.Quota)
+}
+
+// S-5 (review 2026-12-05): the reservation missed the cache, and another
+// request filled it from the committed balance before the transfer touched it
+// again. Applying the debit to the cache after commit counted it twice ($6 in
+// the database, $2 in the cache). The key is now dropped instead.
+func TestWalletTransferCacheFilledAfterCommitIsNotDebitedTwice(t *testing.T) {
+	setupWalletTransferTest(t)
+	useUserCacheMiniRedis(t)
+	u := wtUser(t, 10*wtUSD, 10)
+	require.NoError(t, invalidateUserCache(u.Id))
+	walletTransferTestHookAfterCommit = func() {
+		_, err := GetUserCache(u.Id) // refill from the committed $6
+		require.NoError(t, err)
+	}
+	_, _, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s5"), wtLimits)
+	walletTransferTestHookAfterCommit = nil
+	require.NoError(t, err)
+	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
+	c, err := GetUserCache(u.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 6*wtUSD, c.Quota)
+}
+
+// S-2 (review 2026-12-05): a discounted Epay order counts at what was paid,
+// like the invitation rebate. ¥63 paid at ¥7/$1 for a $10 credit → $9.
+func TestWalletTransferDiscountedEpayOrderCountsAtPaidValue(t *testing.T) {
+	setupWalletTransferTest(t)
+	u := createReserveTestUser(t, 10*wtUSD)
+	wtPaidTopUp(t, u.Id, PaymentProviderEpay, 10, 63, common.TopUpStatusSuccess)
+	var row TopUp
+	require.NoError(t, DB.Where("user_id = ?", u.Id).First(&row).Error)
+	require.Equal(t, 9*wtUSD, epayPaidQuota(&row, 10*wtUSD), "the rebate basis")
+
+	a, err := GetWalletTransferAllowance(u.Id, wtLimits)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9*wtUSD), a.PaidQuota)
+	assert.Equal(t, int64(9*wtUSD), a.Available)
+	_, _, err = CreateWalletTransferOut(u.Id, 9*wtUSD+1, "matcha-camera", wtKey("s2a"), wtLimits)
+	assert.ErrorIs(t, err, ErrWalletTransferExceedsPaid)
+	_, _, err = CreateWalletTransferOut(u.Id, 9*wtUSD, "matcha-camera", wtKey("s2b"), wtLimits)
+	require.NoError(t, err)
+	assert.Equal(t, wtUSD, getUserQuotaFromDB(t, u.Id))
+
+	// Never more than credited: overpaying ¥80 for $10 still counts $10.
+	v := createReserveTestUser(t, 20*wtUSD)
+	wtPaidTopUp(t, v.Id, PaymentProviderEpay, 10, 80, common.TopUpStatusSuccess)
+	a, err = GetWalletTransferAllowance(v.Id, wtLimits)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10*wtUSD), a.PaidQuota)
+
+	// No list price configured: the paid value cannot be computed, nothing counts.
+	operation_setting.Price = 0
+	a, err = GetWalletTransferAllowance(v.Id, wtLimits)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), a.PaidQuota)
+}
+
+// S-4 (review 2026-12-05): a success row without a provider counts as
+// min(Amount × QuotaPerUnit, paid value) and nothing above $10,000. An early
+// Creem row (Amount stored as quota: 5,000,000 for $10) used to count as
+// $5,000,000.
+func TestWalletTransferProviderlessRowsAreBounded(t *testing.T) {
+	setupWalletTransferTest(t)
+	u := createReserveTestUser(t, 100*wtUSD)
+	paid := func() int64 {
+		a, err := GetWalletTransferAllowance(u.Id, wtLimits)
+		require.NoError(t, err)
+		return a.PaidQuota
+	}
+	wtPaidTopUp(t, u.Id, "", 5_000_000, 9.9, common.TopUpStatusSuccess)
+	assert.Equal(t, int64(0), paid(), "above $10,000 per row: not counted")
+	_, _, err := CreateWalletTransferOut(u.Id, wtUSD, "matcha-camera", wtKey("s4a"), wtLimits)
+	assert.ErrorIs(t, err, ErrWalletTransferExceedsPaid)
+
+	// Within the bound, the paid value still caps it: Amount 9000 for ¥9.8.
+	wtPaidTopUp(t, u.Id, "", 9000, 9.8, common.TopUpStatusSuccess)
+	assert.Equal(t, int64(700000), paid(), "¥9.8 / ¥7 = $1.40")
+	// A legacy Epay row paid at list price counts in full.
+	wtPaidTopUp(t, u.Id, "", 2, 14, common.TopUpStatusSuccess)
+	assert.Equal(t, int64(700000+2*wtUSD), paid())
+	// No money recorded: nothing.
+	wtPaidTopUp(t, u.Id, "", 3, 0, common.TopUpStatusSuccess)
+	assert.Equal(t, int64(700000+2*wtUSD), paid())
 }
 
 func TestWalletTransferRefusesBadInputAndDisabledUsers(t *testing.T) {
@@ -368,9 +593,7 @@ func withWalletTransferDB(t *testing.T, db *gorm.DB, dbType common.DatabaseType)
 
 func runWalletTransferRaces(t *testing.T) {
 	t.Helper()
-	old := common.QuotaPerUnit
-	common.QuotaPerUnit = wtUSD
-	t.Cleanup(func() { common.QuotaPerUnit = old })
+	setWalletTransferTestUnits(t)
 	resetBatchUpdateTestState(t)
 	_, priv, _ := ed25519.GenerateKey(nil)
 	setWalletTransferSigningKey(priv)
@@ -429,6 +652,49 @@ func runWalletTransferRaces(t *testing.T) {
 	assert.Len(t, seen, 1, "all requests saw the same transfer")
 	assert.Equal(t, 7*wtUSD, getUserQuotaFromDB(t, v.Id))
 	assert.Len(t, wtRows(t, v.Id), 1)
+
+	// 3 and 4 race each limit on its own (review 2026-12-05, S-6). In 1 the
+	// balance equals the paid total, so the guarded UPDATE alone would hold
+	// it; here only the user row lock keeps the paid total and the daily
+	// limit, which are sums read before the debit.
+	race := func(userId int, n int, limits WalletTransferLimits, tag string) (succeeded int64) {
+		var ok atomic.Int64
+		var wg sync.WaitGroup
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _, err := CreateWalletTransferOut(userId, wtUSD, "matcha-camera", wtKey(fmt.Sprintf("%s%d", tag, i)), limits)
+				switch {
+				case err == nil:
+					ok.Add(1)
+				case errors.Is(err, ErrWalletTransferInsufficient), errors.Is(err, ErrWalletTransferExceedsPaid), errors.Is(err, ErrWalletTransferDailyLimit):
+				default:
+					t.Errorf("%s: unexpected error: %v", tag, err)
+				}
+			}()
+		}
+		wg.Wait()
+		return ok.Load()
+	}
+
+	// 3. Only the paid total limits: balance $100 (mostly free), paid $5,
+	// daily limit $50, 32 requests of $1 → exactly 5 succeed.
+	pa := createReserveTestUser(t, 100*wtUSD)
+	wtPaidTopUp(t, pa.Id, PaymentProviderEpay, 5, 35, common.TopUpStatusSuccess)
+	okA := race(pa.Id, 32, wtLimits, "paidrace")
+	assert.Equal(t, int64(5), okA, "transferred no more than the $5 paid")
+	assert.Len(t, wtRows(t, pa.Id), int(okA))
+	assert.Equal(t, (100-int(okA))*wtUSD, getUserQuotaFromDB(t, pa.Id))
+
+	// 4. Only the daily limit limits: balance $100, paid $100, daily limit $3,
+	// 32 requests of $1 → exactly 3 succeed.
+	da := createReserveTestUser(t, 100*wtUSD)
+	wtPaidTopUp(t, da.Id, PaymentProviderEpay, 100, 700, common.TopUpStatusSuccess)
+	okB := race(da.Id, 32, WalletTransferLimits{DailyLimitQuota: 3 * wtUSD}, "dayrace")
+	assert.Equal(t, int64(3), okB, "transferred no more than the $3 daily limit")
+	assert.Len(t, wtRows(t, da.Id), int(okB))
+	assert.Equal(t, (100-int(okB))*wtUSD, getUserQuotaFromDB(t, da.Id))
 }
 
 func TestWalletTransferRacesOnFileSQLite(t *testing.T) {

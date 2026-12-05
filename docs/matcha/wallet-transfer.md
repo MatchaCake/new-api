@@ -66,10 +66,7 @@ All in one database transaction, after locking the user row (`SELECT … FOR
 UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
 
 1. the key is not used yet (otherwise: replay);
-2. balance ≥ amount (with Redis, the amount is first reserved from the cached
-   balance exactly like a relay request and given back if the transaction does
-   not commit; after commit a cache that missed is corrected like an
-   administrator adjustment);
+2. balance ≥ amount (with Redis, see "Quota cache" below);
 3. amount ≤ **paid total − already transferred**;
 4. amount ≤ daily limit − transferred today (UTC+8 day);
 5. `UPDATE users SET quota = quota - amount WHERE id = ? AND quota >= amount`
@@ -79,16 +76,70 @@ UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
 A wallet log line ("Transferred $x to Matcha Camera (transfer wt_…)", type
 "manage") is written after commit.
 
-**Paid total** = quota credited by the user's successful `top_ups` rows,
-computed the same way settlement credits them: Stripe `money × quota_per_unit`,
-Creem `amount`, everything else (Epay, Waffo, legacy rows) `amount ×
-quota_per_unit`. Not counted: redemption codes, check-in, invitation rewards and
-rebates, administrator quota changes, the trial pack's bonus (its top-up row
-records only the paid part), subscriptions (their rows have amount 0) and
-unpaid/failed orders. Known edges: a top-up bought with an amount discount
-counts at its full credited amount; the rule does not track which quota was
-spent first, so a user who spent their paid quota and later received free quota
-can still transfer up to their paid total.
+**Paid total** = what the user's successful `top_ups` rows were actually paid
+for, order by order:
+
+| provider | counts as |
+|---|---|
+| `epay` | `min(amount × quota_per_unit, money ÷ Price × quota_per_unit)` – the same paid-money basis as the invitation rebate (`epayPaidQuota` in `model/topup.go`), so a discounted order counts at what was paid: at ¥7 per $1, paying ¥63 for $10 counts as $9 |
+| none (legacy rows) | as `epay`, and **nothing** when `amount` is above 10,000 (an early Creem row stores quota in `amount`) |
+| `stripe` | `money × quota_per_unit` |
+| `creem` | `amount` (already quota) |
+| `waffo`, `waffo_pancake` | `amount × quota_per_unit` |
+| `balance` | nothing |
+
+`Price` is the current top-up price option (yuan per USD). When it is 0 or the
+row has no `money`, the paid value cannot be computed and the order counts as
+nothing. Changing `Price` later changes how existing Epay orders count (a lower
+price never counts more than the credited amount).
+
+Not counted: redemption codes, check-in, invitation rewards and rebates,
+administrator quota changes, the trial pack's bonus (its top-up row records
+only the paid part, which is then counted like any Epay order), subscriptions
+(their rows have amount 0) and unpaid/failed orders. Known edge: the rule does
+not track which quota was spent first, so a user who spent their paid quota and
+later received free quota can still transfer up to their paid total.
+
+## Quota cache (Redis)
+
+With `REDIS_CONN_STRING` set, relay requests spend from the cached balance.
+A transfer therefore first reserves the amount from the cached balance (so a
+request in flight cannot spend it while the transaction runs), and as soon as
+the transaction has finished – committed, rolled back, replayed or with an
+unknown outcome – **deletes the user's cache key**; the next read rebuilds it
+from the database. The reservation is never added back and the debit is never
+applied to the cache again: the key can expire and be refilled from the
+pre-debit balance while the transaction runs, and then either would let the
+transferred quota be spent a second time (or count it twice). The database is
+the truth because batch-update mode is refused. A request the rules refuse is
+refused before it touches the cache (the rules are checked once without the
+lock, then again under it); a reservation that missed the cache followed by a
+refusal from inside the transaction or a replay leaves the key alone. Remaining window, the same one every natural cache expiry has
+upstream: a delete that lands between another relay request's cache
+reservation and its database write rebuilds the cache without that one
+reservation until the next expiry.
+
+## Before switching on
+
+1. Check whether the site runs with Redis (`REDIS_CONN_STRING` in the
+   container environment). Both ways are supported; with Redis the cache
+   handling above applies, so make sure the running image contains it.
+2. Make sure `BATCH_UPDATE_ENABLED` is **not** set; with it the feature stays
+   off (`wallet_transfer_disabled`).
+3. Look for success rows without a provider and check their amounts are
+   plain USD figures (single to low hundreds):
+
+   ```sql
+   SELECT payment_provider, count(*), sum(amount), max(amount), sum(money)
+   FROM top_ups WHERE status = 'success' GROUP BY payment_provider;
+   SELECT id, user_id, amount, money, payment_method, create_time
+   FROM top_ups WHERE status = 'success' AND (payment_provider = '' OR payment_provider IS NULL)
+   ORDER BY amount DESC LIMIT 20;
+   ```
+
+   Rows above 10,000 count as nothing; rows below are capped at what was paid
+   at the current `Price`.
+4. Check the `Price` option is the real list price (yuan per USD).
 
 ## Options (`PUT /api/option/`)
 
@@ -133,9 +184,12 @@ public key while rotating.
 ## Tests
 
 `model/matcha_wallet_transfer_test.go`, `controller/matcha_wallet_transfer_test.go`,
-`middleware/matcha_wallet_transfer_routes_test.go`. The race tests run on an
-in-process multi-connection SQLite file; to run them on throwaway PostgreSQL and
-MySQL servers too:
+`middleware/matcha_wallet_transfer_routes_test.go`. The race tests race the
+balance, the paid total and the daily limit each on its own; the latter two
+are only held by the user row lock, so they fail on PostgreSQL / MySQL if
+`lockForUpdate` is lost in a merge (SQLite serialises write transactions and
+passes either way). They run on an in-process multi-connection SQLite file; to
+run them on throwaway PostgreSQL and MySQL servers too:
 
 ```sh
 MATCHA_TEST_POSTGRES_DSN='host=127.0.0.1 port=55432 user=postgres password=… dbname=wt sslmode=disable' \
