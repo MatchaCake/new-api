@@ -14,7 +14,9 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -262,4 +264,54 @@ func TestWalletTransferEndpointRefusals(t *testing.T) {
 	q, _ := wtCall(t, http.MethodGet, 4, "", "bad key!")
 	assert.Equal(t, "wallet_transfer_invalid_request", q.Code)
 	assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"))
+}
+
+// S-1 (review and recheck 2026-12-05): with Redis the feature is off whatever
+// the option says. Both endpoints answer "disabled" before looking at the
+// request; nothing is written and the cache is not touched, cold or warm. A
+// transfer made before Redis was switched on is not readable either.
+func TestWalletTransferOffWithRedis(t *testing.T) {
+	db := setupWalletTransferControllerTest(t)
+	enableWalletTransfer(t)
+	wtCtlUser(t, db, 5, 10*wtCtlUSD, 10)
+	r, raw := wtCall(t, http.MethodPost, 5, wtBody(wtCtlUSD, wtCtlKey), "")
+	require.True(t, r.Success, raw)
+	wtCtlUser(t, db, 6, 10*wtCtlUSD, 10)
+
+	server := miniredis.RunT(t)
+	oldEnabled, oldRDB := common.RedisEnabled, common.RDB
+	common.RedisEnabled = true
+	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() {
+		_ = common.RDB.Close()
+		common.RedisEnabled, common.RDB = oldEnabled, oldRDB
+	})
+
+	for _, warm := range []bool{false, true} {
+		if warm {
+			for _, id := range []int{5, 6} {
+				_, err := model.GetUserCache(id)
+				require.NoError(t, err)
+			}
+		}
+		cacheBefore, commands := server.Dump(), server.CommandCount()
+		for _, id := range []int{5, 6} {
+			for _, body := range []string{wtBody(wtCtlUSD, "camera-2222222222222222"), wtBody(wtCtlUSD, wtCtlKey), "not json"} {
+				r, raw := wtCall(t, http.MethodPost, id, body, "")
+				assert.Equal(t, "wallet_transfer_disabled", r.Code, raw)
+				assert.False(t, r.Success)
+				assert.Nil(t, r.Data)
+			}
+			for _, key := range []string{wtCtlKey, "camera-2222222222222222", "bad key"} {
+				r, raw := wtCall(t, http.MethodGet, id, "", key)
+				assert.Equal(t, "wallet_transfer_disabled", r.Code, raw)
+				assert.Nil(t, r.Data)
+			}
+		}
+		assert.Equal(t, commands, server.CommandCount(), "warm=%v: no cache access", warm)
+		assert.Equal(t, cacheBefore, server.Dump(), "warm=%v: cache unchanged", warm)
+		assert.Equal(t, 9*wtCtlUSD, wtQuota(t, db, 5), "warm=%v", warm)
+		assert.Equal(t, 10*wtCtlUSD, wtQuota(t, db, 6), "warm=%v", warm)
+		assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"), "warm=%v", warm)
+	}
 }
