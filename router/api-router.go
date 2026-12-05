@@ -127,6 +127,9 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/topup", middleware.CriticalRateLimit(), controller.TopUp)
 				selfRoute.POST("/pay", middleware.CriticalRateLimit(), controller.RequestEpay)
 				selfRoute.POST("/trial-pack/pay", middleware.CriticalRateLimit(), controller.RequestTrialPackPay) // fork
+				// fork: wallet transfer-out (docs/matcha/wallet-transfer.md)
+				selfRoute.POST("/self/wallet/transfer-out", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.WalletTransferOut)
+				selfRoute.GET("/self/wallet/transfers/:idempotency_key", middleware.DisableCache(), controller.GetWalletTransfer)
 				selfRoute.POST("/amount", controller.RequestAmount)
 				selfRoute.POST("/stripe/pay", middleware.CriticalRateLimit(), controller.RequestStripePay)
 				selfRoute.POST("/stripe/amount", controller.RequestStripeAmount)
