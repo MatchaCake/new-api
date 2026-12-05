@@ -25,7 +25,8 @@ import (
 // Both answer HTTP 200 with {"success", "message", "code", "data"}. While the
 // feature is off (option off, invalid options, or no signing key) both answer
 // code wallet_transfer_disabled before reading the request body, and nothing
-// is written.
+// is written. With Redis both endpoints answer that whatever the option says;
+// in batch-update mode the transfer endpoint does.
 
 const (
 	walletTransferCodeDisabled         = "wallet_transfer_disabled"
@@ -54,9 +55,10 @@ func walletTransferFail(c *gin.Context, code string, message string, data any) {
 // walletTransferEnabled is the single gate for both endpoints.
 func walletTransferEnabled() (operation_setting.MatchaWalletTransferSetting, bool) {
 	s := operation_setting.GetMatchaWalletTransferSetting()
-	// Batch-update mode delays debits reaching the database; transfers stay
-	// off there (the model refuses too).
-	return s, s.Active() && model.WalletTransferSigningReady() && !common.BatchUpdateEnabled
+	// Batch-update mode delays debits reaching the database, and with Redis
+	// relay requests spend from a cached balance a transfer cannot keep
+	// right; transfers stay off in both (the model refuses too).
+	return s, s.Active() && model.WalletTransferSigningReady() && !common.BatchUpdateEnabled && !common.RedisEnabled
 }
 
 func walletTransferDailyLimitQuota(s operation_setting.MatchaWalletTransferSetting) int {
@@ -160,10 +162,11 @@ func WalletTransferOut(c *gin.Context) {
 // GetWalletTransfer returns the signed-in user's transfer made with the given
 // idempotency key, so a caller that timed out can learn whether it happened.
 // Transfers made before the feature was switched off stay readable while the
-// signing key is configured.
+// signing key is configured. With Redis the feature is unavailable, this
+// endpoint included.
 func GetWalletTransfer(c *gin.Context) {
 	setting := operation_setting.GetMatchaWalletTransferSetting()
-	if !model.WalletTransferSigningReady() {
+	if !model.WalletTransferSigningReady() || common.RedisEnabled {
 		walletTransferFail(c, walletTransferCodeDisabled, "wallet transfer is not available", nil)
 		return
 	}
