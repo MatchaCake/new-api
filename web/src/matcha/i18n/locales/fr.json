@@ -6,5 +6,6 @@
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "Recevez une part en crédit du site à chaque paiement en ligne d'un ami inscrit via votre lien de parrainage. Transférez vos récompenses vers votre solde à tout moment.",
   "Transferable": "Transférable",
   "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})",
-  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})"
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})",
+  "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})": "{{quota}} transféré vers {{destination}} (transfert {{transfer_id}})"
 }
