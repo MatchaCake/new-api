@@ -6,5 +6,6 @@
   "Earn a share of site credit each time a friend who signed up via your referral link pays online. Transfer rewards to your balance anytime.": "好友通过推荐链接注册后，每次在线支付赞助，您可获得一定比例的站内额度返佣。",
   "Transferable": "可划转额度",
   "Trial pack bonus {{quota}} added (order {{trade_no}}, paid {{amount}}, total credited {{total}})": "新人体验包赠送 {{quota}}（订单 {{trade_no}}，实付 {{amount}} 元，本单合计到账 {{total}}）",
-  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "新人体验包订单 {{trade_no}} 按实付金额到账，未赠送（原因：{{reason}}）"
+  "Trial pack order {{trade_no}} credited the paid amount only ({{reason}})": "新人体验包订单 {{trade_no}} 按实付金额到账，未赠送（原因：{{reason}}）",
+  "Transferred {{quota}} to {{destination}} (transfer {{transfer_id}})": "转出 {{quota}} 到抹茶相机（转出单号 {{transfer_id}}）"
 }
