@@ -7,6 +7,11 @@ before (the two new endpoints answer `wallet_transfer_disabled` without reading
 the request, and nothing is written; the only other difference is one new,
 empty table `matcha_wallet_transfers`).
 
+**Not available with Redis or batch updates.** When the site runs with
+`REDIS_CONN_STRING` (Redis) or `BATCH_UPDATE_ENABLED`, the feature is off
+whatever the options say: both endpoints answer `wallet_transfer_disabled`, and
+nothing is written, debited or cached (see "Why not with Redis" below).
+
 The site only debits quota and signs a receipt. What a transfer is worth at the
 destination (the exchange rate) is decided by the destination, not here.
 
@@ -44,7 +49,7 @@ Refusals (`success: false`, `code`):
 
 | code | meaning |
 |---|---|
-| `wallet_transfer_disabled` | switched off, options invalid, no signing key configured, or the site runs with `BATCH_UPDATE_ENABLED` (spending reaches the database late there, so transfers are never allowed) |
+| `wallet_transfer_disabled` | switched off, options invalid, no signing key configured, or the site runs with Redis (`REDIS_CONN_STRING`) or `BATCH_UPDATE_ENABLED` (transfers are never allowed there, see "Why not with Redis") |
 | `wallet_transfer_invalid_request` | bad JSON, unknown field, bad amount or key |
 | `wallet_transfer_destination_not_allowed` | destination not on the allow list |
 | `wallet_transfer_insufficient_balance` | balance too low (`data.available_quota`) |
@@ -58,7 +63,9 @@ Refusals (`success: false`, `code`):
 Returns the caller's transfer made with that key, in the same shape as a
 success above (`replayed: true`), or `wallet_transfer_not_found`. Callers that
 timed out use it to learn whether the transfer happened. Transfers stay readable
-after the feature is switched off, as long as the signing key is configured.
+after the feature is switched off, as long as the signing key is configured and
+the site does not run with Redis (with Redis this endpoint answers
+`wallet_transfer_disabled` too).
 
 ## Money rules
 
@@ -66,7 +73,7 @@ All in one database transaction, after locking the user row (`SELECT … FOR
 UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
 
 1. the key is not used yet (otherwise: replay);
-2. balance ≥ amount (with Redis, see "Quota cache" below);
+2. balance ≥ amount;
 3. amount ≤ **paid total − already transferred**;
 4. amount ≤ daily limit − transferred today (UTC+8 day);
 5. `UPDATE users SET quota = quota - amount WHERE id = ? AND quota >= amount`
@@ -100,32 +107,32 @@ only the paid part, which is then counted like any Epay order), subscriptions
 not track which quota was spent first, so a user who spent their paid quota and
 later received free quota can still transfer up to their paid total.
 
-## Quota cache (Redis)
+## Why not with Redis
 
-With `REDIS_CONN_STRING` set, relay requests spend from the cached balance.
-A transfer therefore first reserves the amount from the cached balance (so a
-request in flight cannot spend it while the transaction runs), and as soon as
-the transaction has finished – committed, rolled back, replayed or with an
-unknown outcome – **deletes the user's cache key**; the next read rebuilds it
-from the database. The reservation is never added back and the debit is never
-applied to the cache again: the key can expire and be refilled from the
-pre-debit balance while the transaction runs, and then either would let the
-transferred quota be spent a second time (or count it twice). The database is
-the truth because batch-update mode is refused. A request the rules refuse is
-refused before it touches the cache (the rules are checked once without the
-lock, then again under it); a reservation that missed the cache followed by a
-refusal from inside the transaction or a replay leaves the key alone. Remaining window, the same one every natural cache expiry has
-upstream: a delete that lands between another relay request's cache
-reservation and its database write rebuilds the cache without that one
-reservation until the next expiry.
+With `REDIS_CONN_STRING` set, relay requests authorize against the cached
+balance and write their spending to the database unconditionally. A transfer
+debits the database, but a request that read the balance before the transfer
+committed can write that old balance into the cache afterwards (the cache
+script only refuses to overwrite a balance that is already there, and the key
+expires every `SYNC_FREQUENCY` seconds). The cache then still shows the
+transferred quota and relay requests can spend it a second time, leaving a
+negative database balance (security review and recheck, 2026-12-05: reproduced
+with plain concurrent requests, no hooks, on SQLite + miniredis and on
+PostgreSQL + Redis). Keeping the cache right would mean changing the shared
+upstream cache code, so the feature refuses to run with Redis instead, the same
+way it refuses batch-update mode. The site this was written for runs without
+Redis.
 
 ## Before switching on
 
-1. Check whether the site runs with Redis (`REDIS_CONN_STRING` in the
-   container environment). Both ways are supported; with Redis the cache
-   handling above applies, so make sure the running image contains it.
-2. Make sure `BATCH_UPDATE_ENABLED` is **not** set; with it the feature stays
-   off (`wallet_transfer_disabled`).
+1. Make sure neither `REDIS_CONN_STRING` nor `BATCH_UPDATE_ENABLED` is set in
+   the container environment; with either the feature stays off
+   (`wallet_transfer_disabled`). Turning Redis on later switches the feature
+   off, query endpoint included (transfers already made stay in the table for
+   reconciliation).
+2. Make sure the running image contains the commit that refuses Redis (fork
+   commit "wallet transfer is off with Redis"); an image with only the earlier
+   cache handling must not be switched on with Redis.
 3. Look for success rows without a provider and check their amounts are
    plain USD figures (single to low hundreds):
 
@@ -194,5 +201,15 @@ run them on throwaway PostgreSQL and MySQL servers too:
 ```sh
 MATCHA_TEST_POSTGRES_DSN='host=127.0.0.1 port=55432 user=postgres password=… dbname=wt sslmode=disable' \
 MATCHA_TEST_MYSQL_DSN='root:…@tcp(127.0.0.1:53306)/wt?charset=utf8mb4&parseTime=True&loc=Local' \
-go test -count=1 -run WalletTransferRacesOn ./model/
+MATCHA_TEST_REDIS_ADDR='127.0.0.1:56379' \
+go test -count=1 -run 'WalletTransferRacesOn|WalletTransferRedisHerd' ./model/
 ```
+
+With Redis: `TestWalletTransferRefusedWithRedis` and
+`TestWalletTransferOffWithRedis` (cold and warm cache: refused, no cache
+command, balance and cache unchanged), and the recheck's concurrent
+reproduction kept as `runWalletTransferRedisHerds` (a $4 transfer racing up to
+16 cache readers, cold and warm; every transfer must be refused and the cache
+must equal the database). It runs on SQLite + miniredis always, and on the
+PostgreSQL / MySQL servers above when `MATCHA_TEST_REDIS_ADDR` points at a
+throwaway Redis (its current database is emptied).

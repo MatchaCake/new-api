@@ -15,11 +15,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -278,209 +280,124 @@ func TestWalletTransferRefusedInBatchUpdateMode(t *testing.T) {
 	assert.Empty(t, wtRows(t, u.Id))
 }
 
-func TestWalletTransferUsesTheRedisReservation(t *testing.T) {
+// S-1 (review and recheck 2026-12-05): with Redis, relay requests authorize
+// against the cached balance, and a reader that loaded the balance before a
+// transfer committed can write it back to the cache afterwards, so the
+// transferred quota could be spent again. With Redis the feature is off: the
+// model refuses before touching the database or the cache.
+func TestWalletTransferRefusedWithRedis(t *testing.T) {
 	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	// A relay request has reserved $7 in the cache.
-	reserved, err := TryReserveUserQuota(u.Id, 7*wtUSD)
-	require.NoError(t, err)
-	require.True(t, reserved)
-	cached := func() int {
+	server := useUserCacheMiniRedis(t)
+	for _, warm := range []bool{false, true} {
+		u := wtUser(t, 10*wtUSD, 10)
+		key := getUserCacheKey(u.Id)
+		if warm {
+			_, err := GetUserCache(u.Id)
+			require.NoError(t, err)
+		}
+		cacheBefore := server.Dump()
+		commands := server.CommandCount()
+
+		_, _, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey(fmt.Sprintf("redis%v", warm)), wtLimits)
+		assert.ErrorIs(t, err, ErrWalletTransferUnavailable, "warm=%v", warm)
+		_, err = GetWalletTransferAllowance(u.Id, wtLimits)
+		assert.ErrorIs(t, err, ErrWalletTransferUnavailable, "warm=%v", warm)
+
+		assert.Equal(t, commands, server.CommandCount(), "warm=%v: no cache access", warm)
+		assert.Equal(t, cacheBefore, server.Dump(), "warm=%v: cache unchanged", warm)
+		assert.Equal(t, warm, server.Exists(key), "warm=%v", warm)
+		assert.Equal(t, 10*wtUSD, getUserQuotaFromDB(t, u.Id), "warm=%v", warm)
+		assert.Empty(t, wtRows(t, u.Id), "warm=%v", warm)
+	}
+}
+
+// runWalletTransferRedisHerd is the recheck's reproduction of S-1 (2026-12-05,
+// no hooks, real concurrency) kept as a regression test: each round a user
+// with $10 (all paid) asks for a $4 transfer while readers request the user
+// cache at the same time, as token authentication does. Before the fix some
+// rounds ended with $6 in the database and $10 in the cache (cold cache; on
+// SQLite + miniredis up to 171 of 300 rounds), after which a $10 relay
+// reservation passed and the database balance went to -$4. Now every transfer
+// is refused and the cache never differs from the database.
+func runWalletTransferRedisHerd(t *testing.T, rounds int, readers int, maxJitter time.Duration, warm bool) {
+	t.Helper()
+	stale := 0
+	for r := range rounds {
+		u := createReserveTestUser(t, 10*wtUSD)
+		wtPaidTopUp(t, u.Id, PaymentProviderEpay, 10, 70, common.TopUpStatusSuccess)
+		require.NoError(t, invalidateUserCache(u.Id))
+		if warm {
+			_, err := GetUserCache(u.Id)
+			require.NoError(t, err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey(fmt.Sprintf("herd%d", r)), wtLimits)
+			if !errors.Is(err, ErrWalletTransferUnavailable) {
+				t.Errorf("round %d: transfer with Redis: got %v, want unavailable", r, err)
+			}
+		}()
+		for i := range readers {
+			wg.Add(1)
+			d := time.Duration(int64(i) * int64(maxJitter) / int64(readers))
+			go func() {
+				defer wg.Done()
+				<-start
+				time.Sleep(d)
+				_, _ = GetUserCache(u.Id)
+			}()
+		}
+		close(start)
+		wg.Wait()
 		c, err := GetUserCache(u.Id)
 		require.NoError(t, err)
-		return c.Quota
-	}
-	require.Equal(t, 3*wtUSD, cached())
-
-	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("rd1"), wtLimits)
-	assert.ErrorIs(t, err, ErrWalletTransferInsufficient)
-	assert.Equal(t, 3*wtUSD, cached())
-
-	// A failed transaction leaves the cache at the database balance (the key is
-	// dropped and rebuilt, never topped up).
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { return errors.New("boom") }
-	_, _, err = CreateWalletTransferOut(u.Id, 2*wtUSD, "matcha-camera", wtKey("rd2"), wtLimits)
-	walletTransferTestHookAfterDebit = nil
-	require.Error(t, err)
-	assert.Equal(t, 3*wtUSD, cached())
-
-	_, _, err = CreateWalletTransferOut(u.Id, 2*wtUSD, "matcha-camera", wtKey("rd3"), wtLimits)
-	require.NoError(t, err)
-	assert.Equal(t, wtUSD, cached())
-	assert.Equal(t, wtUSD, getUserQuotaFromDB(t, u.Id), "database: $10 - relay $7 (persisted directly) - transfer $2")
-	// A cache that was filled from the old balance while the reservation
-	// missed is dropped after commit and rebuilt from the database.
-	w := wtUser(t, 10*wtUSD, 10)
-	require.NoError(t, invalidateUserCache(w.Id))
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
-		// A concurrent reader fills the cache from the pre-debit balance.
-		return populateUserCache(w)
-	}
-	_, _, err = CreateWalletTransferOut(w.Id, 4*wtUSD, "matcha-camera", wtKey("rd4"), wtLimits)
-	walletTransferTestHookAfterDebit = nil
-	require.NoError(t, err)
-	wc, err := GetUserCache(w.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, wc.Quota)
-	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, w.Id))
-	// A replay does not touch the cache.
-	_, replayed, err := CreateWalletTransferOut(u.Id, 2*wtUSD, "matcha-camera", wtKey("rd3"), wtLimits)
-	require.NoError(t, err)
-	assert.True(t, replayed)
-	assert.Equal(t, wtUSD, cached())
-}
-
-// S-1 (review 2026-12-05): the user cache key expires (Redis deletes it) after
-// the reservation and another request refills it from the pre-debit balance
-// before the transfer commits. The reservation is gone; trusting the cache
-// after commit let a relay request spend the transferred $4 again and drove
-// the database balance to -$4. The key is now dropped after commit.
-func TestWalletTransferCacheExpiredDuringTransactionIsDroppedAfterCommit(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	_, err := GetUserCache(u.Id) // the cache holds $10
-	require.NoError(t, err)
-
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
-		// Key expiry, then a concurrent reader refills it with the balance it
-		// sees before this transaction commits ($10).
-		if err := invalidateUserCache(u.Id); err != nil {
-			return err
+		db := getUserQuotaFromDB(t, u.Id)
+		if c.Quota > db {
+			stale++ // the S-1 symptom: transferred quota still spendable
 		}
-		return populateUserCache(u)
-	}
-	_, replayed, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1"), wtLimits)
-	walletTransferTestHookAfterDebit = nil
-	require.NoError(t, err)
-	require.False(t, replayed)
-
-	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, c.Quota, "the cache shows the transfer")
-
-	// A relay request for $10 (only $6 left) is refused; nothing goes negative.
-	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
-	ok, err = TryReserveUserQuota(u.Id, 6*wtUSD)
-	require.NoError(t, err)
-	assert.True(t, ok)
-	assert.Equal(t, 0, getUserQuotaFromDB(t, u.Id))
-}
-
-// S-1 control: without a refill the cache and the database agree.
-func TestWalletTransferCacheMatchesDatabaseWithoutRefill(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	_, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1c"), wtLimits)
-	require.NoError(t, err)
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, c.Quota)
-	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
-}
-
-// S-1 control: a refill while the key still exists keeps the cached quota.
-func TestWalletTransferCacheRefillWithoutExpiryKeepsReservation(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	_, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { return populateUserCache(u) }
-	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1d"), wtLimits)
-	walletTransferTestHookAfterDebit = nil
-	require.NoError(t, err)
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, c.Quota)
-}
-
-// The same expiry during a transaction that rolls back: adding the
-// reservation back to the refilled cache would show $14 for a $10 account.
-// The key is dropped instead and rebuilt from the database.
-func TestWalletTransferCacheExpiredDuringRollbackIsNotToppedUp(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	_, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error {
-		if err := invalidateUserCache(u.Id); err != nil {
-			return err
+		if c.Quota != 10*wtUSD || db != 10*wtUSD {
+			t.Errorf("round %d (warm=%v, readers=%d): database %d, cache %d, want both %d", r, warm, readers, db, c.Quota, 10*wtUSD)
 		}
-		if err := populateUserCache(u); err != nil {
-			return err
+		assert.Empty(t, wtRows(t, u.Id))
+	}
+	t.Logf("Redis herd warm=%v readers=%d jitter<=%v: %d of %d rounds with the cache above the database", warm, readers, maxJitter, stale, rounds)
+}
+
+func runWalletTransferRedisHerds(t *testing.T, rounds int) {
+	t.Helper()
+	setWalletTransferTestUnits(t)
+	resetBatchUpdateTestState(t)
+	_, priv, _ := ed25519.GenerateKey(nil)
+	setWalletTransferSigningKey(priv)
+	t.Cleanup(func() { setWalletTransferSigningKey(nil) })
+	common.SyncFrequency = 60
+	for _, warm := range []bool{false, true} {
+		for _, c := range []struct {
+			readers int
+			jitter  time.Duration
+		}{{1, 2 * time.Millisecond}, {16, 2 * time.Millisecond}, {16, 0}} {
+			runWalletTransferRedisHerd(t, rounds, c.readers, c.jitter, warm)
 		}
-		return errors.New("boom after debit")
 	}
-	_, _, err = CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s1r"), wtLimits)
-	walletTransferTestHookAfterDebit = nil
-	require.Error(t, err)
-	assert.Equal(t, 10*wtUSD, getUserQuotaFromDB(t, u.Id))
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 10*wtUSD, c.Quota)
-	ok, err := TryReserveUserQuota(u.Id, 10*wtUSD+1)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	assert.Equal(t, 10*wtUSD, getUserQuotaFromDB(t, u.Id))
 }
 
-// With Redis, a transfer refused by the rules never reserves from the cache
-// and never deletes the key (a refusal costs nothing in cache rebuilds).
-func TestWalletTransferRefusalLeavesTheCacheAlone(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 2)
-	_, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	debits := 0
-	walletTransferTestHookAfterDebit = func(tx *gorm.DB) error { debits++; return nil }
-	_, _, err = CreateWalletTransferOut(u.Id, 3*wtUSD, "matcha-camera", wtKey("pre1"), wtLimits)
-	assert.ErrorIs(t, err, ErrWalletTransferExceedsPaid)
-	_, _, err = CreateWalletTransferOut(u.Id, wtUSD, "matcha-camera", wtKey("pre2"), WalletTransferLimits{DailyLimitQuota: wtUSD - 1})
-	assert.ErrorIs(t, err, ErrWalletTransferDailyLimit)
-	walletTransferTestHookAfterDebit = nil
-	assert.Zero(t, debits, "refused before any debit")
-	n, err := common.RDB.Exists(context.Background(), getUserCacheKey(u.Id)).Result()
-	require.NoError(t, err)
-	assert.Equal(t, int64(1), n, "the cache key was not dropped")
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 10*wtUSD, c.Quota)
-}
-
-// S-5 (review 2026-12-05): the reservation missed the cache, and another
-// request filled it from the committed balance before the transfer touched it
-// again. Applying the debit to the cache after commit counted it twice ($6 in
-// the database, $2 in the cache). The key is now dropped instead.
-func TestWalletTransferCacheFilledAfterCommitIsNotDebitedTwice(t *testing.T) {
-	setupWalletTransferTest(t)
-	useUserCacheMiniRedis(t)
-	u := wtUser(t, 10*wtUSD, 10)
-	require.NoError(t, invalidateUserCache(u.Id))
-	walletTransferTestHookAfterCommit = func() {
-		_, err := GetUserCache(u.Id) // refill from the committed $6
-		require.NoError(t, err)
-	}
-	_, _, err := CreateWalletTransferOut(u.Id, 4*wtUSD, "matcha-camera", wtKey("s5"), wtLimits)
-	walletTransferTestHookAfterCommit = nil
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, getUserQuotaFromDB(t, u.Id))
-	c, err := GetUserCache(u.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 6*wtUSD, c.Quota)
+// useWalletTransferRedis points the user cache at a real Redis for the test
+// and empties its current database first (use a throwaway Redis).
+func useWalletTransferRedis(t *testing.T, addr string) {
+	t.Helper()
+	oldEnabled, oldRDB, oldSync := common.RedisEnabled, common.RDB, common.SyncFrequency
+	common.RedisEnabled = true
+	common.RDB = redis.NewClient(&redis.Options{Addr: addr})
+	require.NoError(t, common.RDB.Ping(context.Background()).Err())
+	require.NoError(t, common.RDB.FlushDB(context.Background()).Err())
+	t.Cleanup(func() {
+		_ = common.RDB.Close()
+		common.RedisEnabled, common.RDB, common.SyncFrequency = oldEnabled, oldRDB, oldSync
+	})
 }
 
 // S-2 (review 2026-12-05): a discounted Epay order counts at what was paid,
@@ -697,7 +614,8 @@ func runWalletTransferRaces(t *testing.T) {
 	assert.Equal(t, (100-int(okB))*wtUSD, getUserQuotaFromDB(t, da.Id))
 }
 
-func TestWalletTransferRacesOnFileSQLite(t *testing.T) {
+func openWalletTransferFileSQLite(t *testing.T) *gorm.DB {
+	t.Helper()
 	dir := t.TempDir()
 	// The production DSN parameters (common.sqliteConcurrencyParams).
 	dsn := filepath.Join(dir, "wt.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate"
@@ -707,8 +625,19 @@ func TestWalletTransferRacesOnFileSQLite(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(8)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	withWalletTransferDB(t, db, common.DatabaseTypeSQLite)
+	return db
+}
+
+func TestWalletTransferRacesOnFileSQLite(t *testing.T) {
+	withWalletTransferDB(t, openWalletTransferFileSQLite(t), common.DatabaseTypeSQLite)
 	runWalletTransferRaces(t)
+}
+
+func TestWalletTransferRedisHerdOnFileSQLite(t *testing.T) {
+	db := openWalletTransferFileSQLite(t)
+	withWalletTransferDB(t, db, common.DatabaseTypeSQLite)
+	useUserCacheMiniRedis(t)
+	runWalletTransferRedisHerds(t, 50)
 }
 
 // Set MATCHA_TEST_POSTGRES_DSN / MATCHA_TEST_MYSQL_DSN to run the same races
@@ -722,6 +651,11 @@ func TestWalletTransferRacesOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 	withWalletTransferDB(t, db, common.DatabaseTypePostgreSQL)
 	runWalletTransferRaces(t)
+	// With MATCHA_TEST_REDIS_ADDR (a throwaway Redis) also run the S-1 herd.
+	if addr := os.Getenv("MATCHA_TEST_REDIS_ADDR"); addr != "" {
+		useWalletTransferRedis(t, addr)
+		runWalletTransferRedisHerds(t, 100)
+	}
 }
 
 func TestWalletTransferRacesOnMySQL(t *testing.T) {
@@ -733,6 +667,10 @@ func TestWalletTransferRacesOnMySQL(t *testing.T) {
 	require.NoError(t, err)
 	withWalletTransferDB(t, db, common.DatabaseTypeMySQL)
 	runWalletTransferRaces(t)
+	if addr := os.Getenv("MATCHA_TEST_REDIS_ADDR"); addr != "" {
+		useWalletTransferRedis(t, addr)
+		runWalletTransferRedisHerds(t, 100)
+	}
 }
 
 func TestParseWalletTransferSigningKey(t *testing.T) {
