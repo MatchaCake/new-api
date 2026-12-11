@@ -433,6 +433,8 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 	// OrderID is Pancake's internal ORD_* (logs only).
 	rawTradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	isSubscription := strings.HasPrefix(rawTradeNo, "WAFFO_PANCAKE_SUB-")
+	// Fork: the webhook handler has checked that event.Mode is the environment in the path.
+	verifiedPaidMoney := matchaDeskPancakePaidAmount(event.Data.Amount, strings.ToLower(strings.TrimSpace(event.Mode)), bodyBytes)
 
 	resolve := service.ResolveWaffoPancakeTradeNo
 	if isSubscription {
@@ -456,7 +458,7 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 	defer UnlockOrder(tradeNo)
 
 	if isSubscription {
-		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
+		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, "", verifiedPaidMoney); err != nil {
 			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 			c.String(http.StatusInternalServerError, "retry")
 			return
@@ -466,7 +468,7 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 		return
 	}
 
-	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
+	if err := model.RechargeWaffoPancake(tradeNo, verifiedPaidMoney); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 		c.String(http.StatusInternalServerError, "retry")
 		return

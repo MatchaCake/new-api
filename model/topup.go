@@ -394,7 +394,7 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // 在同一个事务内完成，因此同一订单的并发/重复回调（包括多实例部署下）最多充值一次。
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
-func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, verifiedPaidMoney ...float64) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -441,7 +441,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 			return settleErr
 		}
 		trialPack, settleErr = settleTrialPackTx(tx, topUp, quotaToAdd)
-		return settleErr
+		return recordMatchaDeskExternalTopUpAfterSettlement(tx, topUp, settleErr, verifiedPaidMoney...)
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
@@ -461,7 +461,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	return false, nil
 }
 
-func Recharge(referenceId string, customerId string, callerIp string) (err error) {
+func Recharge(referenceId string, customerId string, callerIp string, verifiedPaidMoney ...float64) (err error) {
 	if referenceId == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -511,7 +511,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		rebate, settleErr = settleTopUpQuota(tx, topUp, quota, stripePaidQuota(topUp, quota), map[string]any{
 			"stripe_customer": customerId,
 		})
-		return settleErr
+		return recordMatchaDeskExternalTopUpAfterSettlement(tx, topUp, settleErr, verifiedPaidMoney...)
 	})
 
 	if err != nil {
@@ -755,6 +755,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		if trialPack, settleErr = settleTrialPackTx(tx, topUp, quotaToAdd); settleErr != nil {
 			return settleErr
 		}
+		if err := recordMatchaDeskManualTopUpTx(tx, topUp); err != nil {
+			return err
+		}
 
 		userId = topUp.UserId
 		payMoney = topUp.PaymentAmount()
@@ -773,7 +776,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	trialPack.record(callerIp, paymentMethod)
 	return nil
 }
-func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {
+func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string, verifiedPaidMoney ...float64) (err error) {
 	if referenceId == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -833,7 +836,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 
 		var settleErr error
 		rebate, settleErr = settleTopUpQuota(tx, topUp, quota, quota, updateFields)
-		return settleErr
+		return recordMatchaDeskExternalTopUpAfterSettlement(tx, topUp, settleErr, verifiedPaidMoney...)
 	})
 
 	if err != nil {
@@ -848,7 +851,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	return nil
 }
 
-func RechargeWaffo(tradeNo string, callerIp string) (err error) {
+func RechargeWaffo(tradeNo string, callerIp string, verifiedPaidMoney ...float64) (err error) {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -893,7 +896,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 
 		var settleErr error
 		rebate, settleErr = settleTopUpQuota(tx, topUp, quotaToAdd, quotaToAdd, nil)
-		return settleErr
+		return recordMatchaDeskExternalTopUpAfterSettlement(tx, topUp, settleErr, verifiedPaidMoney...)
 	})
 
 	if err != nil {
@@ -910,7 +913,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	return nil
 }
 
-func RechargeWaffoPancake(tradeNo string) (err error) {
+func RechargeWaffoPancake(tradeNo string, verifiedPaidMoney ...float64) (err error) {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -955,7 +958,7 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 
 		var settleErr error
 		rebate, settleErr = settleTopUpQuota(tx, topUp, quotaToAdd, quotaToAdd, nil)
-		return settleErr
+		return recordMatchaDeskExternalTopUpAfterSettlement(tx, topUp, settleErr, verifiedPaidMoney...)
 	})
 
 	if err != nil {
