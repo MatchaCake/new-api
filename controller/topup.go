@@ -508,7 +508,8 @@ func EpayNotify(c *gin.Context) {
 			_, _ = c.Writer.Write([]byte("fail"))
 			return
 		}
-		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP())
+		verifiedPaidMoney := matchaDeskParseVerifiedPaymentAmount(verifyInfo.Money, 1)
+		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), verifiedPaidMoney)
 		if err != nil {
 			switch {
 			case errors.Is(err, model.ErrTopUpNotFound):

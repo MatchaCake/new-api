@@ -170,7 +170,8 @@ func SubscriptionEpayNotify(c *gin.Context) {
 		return
 	}
 
-	if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
+	verifiedPaidMoney := matchaDeskParseVerifiedPaymentAmount(verifyInfo.Money, 1)
+	if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type, verifiedPaidMoney); err != nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}
@@ -228,7 +229,8 @@ func SubscriptionEpayReturn(c *gin.Context) {
 			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 			return
 		}
-		if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
+		verifiedPaidMoney := matchaDeskParseVerifiedPaymentAmount(verifyInfo.Money, 1)
+		if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type, verifiedPaidMoney); err != nil {
 			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 			return
 		}
