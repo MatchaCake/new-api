@@ -34,7 +34,9 @@ func MatchaIssueDeskTicket(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": "disabled"})
 		return
 	}
-	paid, err := model.MatchaDeskEverPaid(identity.UserID)
+	// UserAuth put the role of the session's user row (read from the database
+	// on every request) into the context; administrators and root qualify.
+	paid, err := model.MatchaDeskRemoteEligible(identity.UserID, c.GetInt("role"))
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": "eligibility_unavailable"})
 		return
