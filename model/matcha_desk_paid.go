@@ -418,6 +418,22 @@ func recordMatchaDeskAdminAuditTx(tx *gorm.DB, operatorID, targetUserID int, act
 	}).Error
 }
 
+// MatchaDeskRemoteEligible decides the paid claim of a desk-remote ticket.
+// Administrators and root qualify without a payment record: they can add
+// balance to their own account, so asking them to pay proves nothing. Nothing
+// is written to matcha_desk_paid_eligibilities for them, and the marker is not
+// even read. Everyone else needs the persisted lifetime marker. role must come
+// from the authenticated session (the user row, not the request body).
+func MatchaDeskRemoteEligible(userID, role int) (bool, error) {
+	if userID <= 0 {
+		return false, nil
+	}
+	if role >= common.RoleAdminUser {
+		return true, nil
+	}
+	return MatchaDeskEverPaid(userID)
+}
+
 // MatchaDeskEverPaid reports the persisted lifetime qualification. It is
 // intentionally independent of the feature switch so a prepared database can
 // be checked before signing is enabled.
