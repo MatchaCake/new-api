@@ -337,6 +337,52 @@ func TestMatchaDeskEnabledWithoutPreparedTablesStillSettlesPayments(t *testing.T
 	assert.Equal(t, 2*2*int(common.QuotaPerUnit), quota)
 }
 
+func TestMatchaDeskRemoteEligibleForAdminsRootAndPaidUsersOnly(t *testing.T) {
+	setupMatchaDeskPaidTest(t)
+	admin := newMatchaDeskPaidUser(t, common.RoleAdminUser)
+	root := newMatchaDeskPaidUser(t, common.RoleRootUser)
+	unpaid := newMatchaDeskPaidUser(t, common.RoleCommonUser)
+	paidUser := newMatchaDeskPaidUser(t, common.RoleCommonUser)
+	require.NoError(t, DB.Create(&MatchaDeskPaidEligibility{UserId: paidUser.Id, Source: MatchaDeskPaidSourceExternal}).Error)
+	for _, tc := range []struct {
+		name string
+		user *User
+		want bool
+	}{
+		{"administrator without a payment", admin, true},
+		{"root without a payment", root, true},
+		{"ordinary user without a payment", unpaid, false},
+		{"ordinary user who paid", paidUser, true},
+	} {
+		got, err := MatchaDeskRemoteEligible(tc.user.Id, tc.user.Role)
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+	got, err := MatchaDeskRemoteEligible(0, common.RoleRootUser)
+	require.NoError(t, err)
+	assert.False(t, got, "no user, no ticket")
+
+	// Administrators and root are not recorded as paid: no fake marker.
+	for _, user := range []*User{admin, root} {
+		everPaid, err := MatchaDeskEverPaid(user.Id)
+		require.NoError(t, err)
+		assert.False(t, everPaid)
+	}
+	var rows int64
+	require.NoError(t, DB.Model(&MatchaDeskPaidEligibility{}).Count(&rows).Error)
+	assert.Equal(t, int64(1), rows, "only the paying user has a row")
+
+	// The marker is not even read for them: a site whose tables were never
+	// prepared still lets administrators in and still refuses everyone else.
+	require.NoError(t, DB.Migrator().DropTable(&MatchaDeskPaidEligibility{}))
+	t.Cleanup(func() { require.NoError(t, PrepareMatchaDeskPaidSchema()) })
+	got, err = MatchaDeskRemoteEligible(admin.Id, admin.Role)
+	require.NoError(t, err)
+	assert.True(t, got)
+	_, err = MatchaDeskRemoteEligible(unpaid.Id, unpaid.Role)
+	assert.Error(t, err, "ordinary users still need the marker table")
+}
+
 func TestMatchaDeskAdminPaidGrantRequiresEnabledOrdinaryTestAccount(t *testing.T) {
 	setupMatchaDeskPaidTest(t)
 	target := newMatchaDeskPaidUser(t, common.RoleCommonUser)
