@@ -110,6 +110,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	defer service.CloseResponseBodyGracefully(resp)
+	omitted := newOmittedUsage(info)
 
 	model := info.UpstreamModelName
 	var responseId string
@@ -129,6 +130,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 		if len(data) > 0 {
+			omitted.observeChunk(data)
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
@@ -170,6 +172,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 	}
+
+	lastStreamData = omitted.addToStream(usage, containStreamUsage, usageFrame, lastStreamData)
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
@@ -410,6 +414,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		simpleResponse.Usage = *fallbackUsage
 		usageModified = true
 	}
+
+	responseBody = newOmittedUsage(info).addToResponse(&simpleResponse, usageModified, responseBody)
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
 

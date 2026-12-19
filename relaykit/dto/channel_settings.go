@@ -154,6 +154,14 @@ type ChannelOtherSettings struct {
 	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
 	// differ from the route's default are kept.
 	PluginRoutes map[string]bool `json:"plugin_routes,omitempty"`
+	// UsageOmitsToolCalls marks an OpenAI-compatible upstream whose reported
+	// completion tokens leave out the tool calls it returns, such as a web
+	// chat bridge that parses tool calls out of the reply text and counts only
+	// the text left over. Chat completions on such a channel add a local
+	// estimate of each returned tool call (name, arguments, and the same
+	// per-call overhead as the missing-usage fallback) to the reported
+	// completion tokens. Off trusts the reported usage as is.
+	UsageOmitsToolCalls bool `json:"usage_omits_tool_calls,omitempty"`
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {
