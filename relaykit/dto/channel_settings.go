@@ -162,6 +162,15 @@ type ChannelOtherSettings struct {
 	// per-call overhead as the missing-usage fallback) to the reported
 	// completion tokens. Off trusts the reported usage as is.
 	UsageOmitsToolCalls bool `json:"usage_omits_tool_calls,omitempty"`
+	// UsageImageOutputTokens is for an OpenAI-compatible upstream that returns
+	// generated images inline in the reply text, as base64 data URLs, and
+	// leaves them out of its reported completion tokens, such as a web chat
+	// bridge. It maps a model name, as the client requests it, to the
+	// completion tokens one returned image is billed as. Chat completions for
+	// a listed model add that many tokens per image to the reported usage.
+	// Models not listed, and channels without the setting, trust the reported
+	// usage as is.
+	UsageImageOutputTokens map[string]int `json:"usage_image_output_tokens,omitempty"`
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {

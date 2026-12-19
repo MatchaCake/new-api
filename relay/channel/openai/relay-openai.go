@@ -181,9 +181,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	omitted.leaveOutImages(&responseTextBuilder)
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
+		addCompletionTokens(usage, omitted.uncounted)
 	} else {
 		service.EstimateForwardedOutput(info, info.Generation.Usage, responseTextBuilder.String)
 	}
@@ -218,7 +220,7 @@ func scanChatStream(c *gin.Context, resp *http.Response, info *relaycommon.Relay
 		handle(data, sr)
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 	if convertedText.Len() > 0 {
-		service.EstimateForwardedOutput(info, info.Generation.Usage, convertedText.String)
+		service.EstimateForwardedOutput(info, info.Generation.Usage, func() string { return withoutInlineImages(convertedText.String()) })
 	}
 	info.StreamStatus.RequireTerminal()
 }
