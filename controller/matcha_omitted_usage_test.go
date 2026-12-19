@@ -22,13 +22,15 @@ type omittedUsageReply struct {
 	name   string
 	chunks []string
 	body   string
+	sent   string // reaches the client
 	// charged is prompt + completion tokens; the test prices both at 1 quota.
 	charged int
 }
 
 const (
-	omittedUsageArgs = `{"path":"/tmp/ledger-A.csv"}`
-	omittedUsageCall = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/tmp/ledger-A.csv\"}"}}]`
+	omittedUsageImage = `![image](data:image/png;base64,iVBORw0KGgo=)`
+	omittedUsageArgs  = `{"path":"/tmp/ledger-A.csv"}`
+	omittedUsageCall  = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/tmp/ledger-A.csv\"}"}}]`
 )
 
 func omittedUsageReplies() []omittedUsageReply {
@@ -42,12 +44,20 @@ func omittedUsageReplies() []omittedUsageReply {
 	}
 	const none = `{"prompt_tokens":100,"completion_tokens":0,"total_tokens":100}`
 	const some = `{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}`
+	const imageUsage = `{"prompt_tokens":33,"completion_tokens":18,"total_tokens":51}`
+	const imageBody = `{"id":"c","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Two: ` +
+		omittedUsageImage + omittedUsageImage + `"}}],"usage":` + imageUsage + `}`
+	image := []string{`{"choices":[{"index":0,"delta":{"content":"Two: ![image](data:ima"}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"ge/png;base64,iVBORw0KGgo=)` + omittedUsageImage + `"}}]}`,
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`}
 	return []omittedUsageReply{
-		{"only a tool call", []string{toolCall, stop, `{"choices":[],"usage":` + none + `}`}, body(`null`, none), 100 + call},
-		{"text and a tool call", []string{text, toolCall, stop, `{"choices":[],"usage":` + some + `}`}, body(`"I will read it."`, some), 112 + call},
-		{"usage before the last two chunks", []string{text, toolCall, `{"choices":[],"usage":` + some + `}`, stop, `{"choices":[]}`}, "", 112 + call},
-		{"usage before the finish chunk", []string{text, toolCall, `{"choices":[],"usage":` + some + `}`, stop}, "", 112 + call},
-		{"usage after the finish chunk, with an empty choice", []string{text, toolCall, stop, `{"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":` + some + `}`}, "", 112 + call},
+		{"only a tool call", []string{toolCall, stop, `{"choices":[],"usage":` + none + `}`}, body(`null`, none), "read_file", 100 + call},
+		{"text and a tool call", []string{text, toolCall, stop, `{"choices":[],"usage":` + some + `}`}, body(`"I will read it."`, some), "read_file", 112 + call},
+		{"usage before the last two chunks", []string{text, toolCall, `{"choices":[],"usage":` + some + `}`, stop, `{"choices":[]}`}, "", "read_file", 112 + call},
+		{"usage before the finish chunk", []string{text, toolCall, `{"choices":[],"usage":` + some + `}`, stop}, "", "read_file", 112 + call},
+		{"usage after the finish chunk, with an empty choice", []string{text, toolCall, stop, `{"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":` + some + `}`}, "", "read_file", 112 + call},
+		{"images", append(image[:3:3], `{"choices":[],"usage":`+imageUsage+`}`), imageBody, "iVBORw0KGgo=", 51 + 2*1120},
+		{"images, usage before the last two chunks", append(image[:2:2], `{"choices":[],"usage":`+imageUsage+`}`, image[2], `{"choices":[]}`), "", "iVBORw0KGgo=", 51 + 2*1120},
 	}
 }
 
@@ -67,7 +77,7 @@ func TestOmittedUsageIsCharged(t *testing.T) {
 					fixture := newResponsesWSBillingTest(t, `tier("tokens", p*2 + c*2)`, nil)
 					// Its health samples stay in memory and would show up in the model square tests.
 					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
-					fixture.channel.SetOtherSettings(dto.ChannelOtherSettings{UsageOmitsToolCalls: true})
+					fixture.channel.SetOtherSettings(dto.ChannelOtherSettings{UsageOmitsToolCalls: true, UsageImageOutputTokens: map[string]int{"ws-billing": 1120}})
 					require.NoError(t, model.DB.Model(fixture.channel).Update("settings", fixture.channel.OtherSettings).Error)
 					fixture.httpUpstream = func(w http.ResponseWriter, _ *http.Request) {
 						if !stream {
@@ -80,7 +90,7 @@ func TestOmittedUsageIsCharged(t *testing.T) {
 					}
 					recorder := fixture.relayText(t, format, stream)
 					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-					assert.Contains(t, recorder.Body.String(), "read_file")
+					assert.Contains(t, recorder.Body.String(), reply.sent)
 					assertResponsesWSAccounting(t, fixture, []int{reply.charged})
 					if stream && format == types.RelayFormatClaude {
 						var entry model.Log

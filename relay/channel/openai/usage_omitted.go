@@ -24,6 +24,9 @@ type omittedUsage struct {
 	toolCallText  strings.Builder
 	toolCallNames []string
 	seenToolCalls map[string]struct{}
+	imageTokens   int // for each returned image, 0 when they are not added
+	content       strings.Builder
+	uncounted     int // image tokens to add to a local estimate, see leaveOutImages
 }
 
 func newOmittedUsage(info *relaycommon.RelayInfo) *omittedUsage {
@@ -31,6 +34,7 @@ func newOmittedUsage(info *relaycommon.RelayInfo) *omittedUsage {
 		info:          info,
 		toolCalls:     info.ChannelOtherSettings.UsageOmitsToolCalls,
 		seenToolCalls: make(map[string]struct{}),
+		imageTokens:   imageOutputTokensPerImage(info),
 	}
 }
 
@@ -42,10 +46,14 @@ func (o *omittedUsage) observeChunk(data string) {
 		// it records was already taken by scanChatStream, so it goes nowhere.
 		observeStreamChoices(&relaycommon.RelayInfo{}, data, o.seenToolCalls, &o.toolCallNames)
 	}
+	if o.imageTokens > 0 {
+		appendStreamContent(data, &o.content)
+	}
 }
 
 func (o *omittedUsage) streamTokens() int {
-	return omittedToolCallTokens(o.info.UpstreamModelName, o.toolCallText.String(), len(o.toolCallNames))
+	return omittedToolCallTokens(o.info.UpstreamModelName, o.toolCallText.String(), len(o.toolCallNames)) +
+		omittedImageTokens(o.content.String(), o.imageTokens)
 }
 
 // addToStream adds the omitted tokens after the last chunk and returns that
@@ -72,6 +80,19 @@ func (o *omittedUsage) addToStream(usage *dto.Usage, reported bool, frame string
 	return lastChunk
 }
 
+// leaveOutImages removes the images from the reply text a missing usage is
+// estimated from. What the channel bills for them is kept in uncounted, for the
+// handler to add to that estimate.
+func (o *omittedUsage) leaveOutImages(reply *strings.Builder) {
+	text := withoutInlineImages(reply.String())
+	if len(text) == reply.Len() {
+		return
+	}
+	reply.Reset()
+	reply.WriteString(text)
+	o.uncounted = omittedImageTokens(o.content.String(), o.imageTokens)
+}
+
 // addToResponse does the same for a non-stream reply and returns its body.
 // estimated tells that the upstream reported no usage and a local count
 // already took its place.
@@ -82,6 +103,9 @@ func (o *omittedUsage) addToResponse(response *dto.OpenAITextResponse, estimated
 	added := 0
 	if o.toolCalls {
 		added += omittedResponseToolCallTokens(o.info.UpstreamModelName, response.Choices)
+	}
+	for _, choice := range response.Choices {
+		added += omittedImageTokens(choice.Message.StringContent(), o.imageTokens)
 	}
 	if added <= 0 {
 		return body
