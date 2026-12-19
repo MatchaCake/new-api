@@ -124,6 +124,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var streamFunctionCallNames []string
 	usageOmitsToolCalls := info.ChannelOtherSettings.UsageOmitsToolCalls
 	var toolCallTextBuilder strings.Builder
+	imageTokens := imageOutputTokensPerImage(info)
+	var contentBuilder strings.Builder
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
@@ -141,6 +143,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
 			if usageOmitsToolCalls {
 				appendStreamToolCallText(data, &toolCallTextBuilder)
+			}
+			if imageTokens > 0 {
+				appendStreamContent(data, &contentBuilder)
 			}
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
@@ -186,6 +191,16 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if containStreamUsage && usageOmitsToolCalls {
 		added := omittedToolCallTokens(info.UpstreamModelName, toolCallTextBuilder.String(), len(streamFunctionCallNames))
 		if added > 0 {
+			addCompletionTokens(usage, added)
+			if usageFrame == lastStreamData {
+				lastStreamData = setUsageTokens(lastStreamData, usage)
+			}
+		}
+	}
+
+	// Same for the images it returned inline in the reply text.
+	if containStreamUsage && imageTokens > 0 {
+		if added := omittedImageTokens(contentBuilder.String(), imageTokens); added > 0 {
 			addCompletionTokens(usage, added)
 			if usageFrame == lastStreamData {
 				lastStreamData = setUsageTokens(lastStreamData, usage)
@@ -351,6 +366,17 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			}
 		}
 		if added := omittedToolCallTokens(info.UpstreamModelName, toolCallText.String(), calls); added > 0 {
+			addCompletionTokens(&simpleResponse.Usage, added)
+			responseBody = common.StringToByteSlice(setUsageTokens(string(responseBody), &simpleResponse.Usage))
+		}
+	}
+
+	if perImage := imageOutputTokensPerImage(info); !usageModified && perImage > 0 {
+		added := 0
+		for _, choice := range simpleResponse.Choices {
+			added += omittedImageTokens(choice.Message.StringContent(), perImage)
+		}
+		if added > 0 {
 			addCompletionTokens(&simpleResponse.Usage, added)
 			responseBody = common.StringToByteSlice(setUsageTokens(string(responseBody), &simpleResponse.Usage))
 		}
