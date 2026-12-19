@@ -122,6 +122,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
+	usageOmitsToolCalls := info.ChannelOtherSettings.UsageOmitsToolCalls
+	var toolCallTextBuilder strings.Builder
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
@@ -137,6 +139,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 			lastStreamData = data
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			if usageOmitsToolCalls {
+				appendStreamToolCallText(data, &toolCallTextBuilder)
+			}
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
@@ -172,6 +177,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				logger.LogDebug(c, "usage extracted from second last SSE: PromptTokens=%d, CompletionTokens=%d, TotalTokens=%d, InputTokens=%d, OutputTokens=%d",
 					usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
 					usage.InputTokens, usage.OutputTokens)
+			}
+		}
+	}
+
+	// The channel's upstream counts only the reply text, so the tool calls it
+	// returned are added to its usage before the final chunk goes out.
+	if containStreamUsage && usageOmitsToolCalls {
+		added := omittedToolCallTokens(info.UpstreamModelName, toolCallTextBuilder.String(), len(streamFunctionCallNames))
+		if added > 0 {
+			addCompletionTokens(usage, added)
+			if usageFrame == lastStreamData {
+				lastStreamData = setUsageTokens(lastStreamData, usage)
 			}
 		}
 	}
@@ -321,6 +338,22 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 		simpleResponse.Usage = *fallbackUsage
 		usageModified = true
+	}
+
+	if !usageModified && info.ChannelOtherSettings.UsageOmitsToolCalls {
+		var toolCallText strings.Builder
+		calls := 0
+		for _, choice := range simpleResponse.Choices {
+			for _, tc := range choice.Message.ParseToolCalls() {
+				toolCallText.WriteString(tc.Function.Name)
+				toolCallText.WriteString(tc.Function.Arguments)
+				calls++
+			}
+		}
+		if added := omittedToolCallTokens(info.UpstreamModelName, toolCallText.String(), calls); added > 0 {
+			addCompletionTokens(&simpleResponse.Usage, added)
+			responseBody = common.StringToByteSlice(setUsageTokens(string(responseBody), &simpleResponse.Usage))
+		}
 	}
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)
