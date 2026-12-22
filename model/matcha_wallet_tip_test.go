@@ -208,6 +208,35 @@ func TestWalletTipRollsBackAfterEveryStep(t *testing.T) {
 	})
 }
 
+// The statements that move a tip hold on their own, without the checks that
+// normally run before them.
+func TestWalletTipStatementsKeepBalancesInBounds(t *testing.T) {
+	forEachTipTestDB(t, func(t *testing.T) {
+		short, full := errors.New("short"), errors.New("full")
+		for _, c := range []struct {
+			name               string
+			from, to, quota    int
+			err                error
+			fromAfter, toAfter int
+		}{
+			{"one more than the balance", wtUSD, 0, wtUSD + 1, short, wtUSD, 0},
+			{"no balance", 0, 0, 1, short, 0, 0},
+			{"negative balance", -wtUSD, 0, 1, short, -wtUSD, 0},
+			{"the whole balance", wtUSD, 0, wtUSD, nil, 0, wtUSD},
+			{"one more than fits", wtUSD, common.MaxWalletQuota, 1, full, wtUSD, common.MaxWalletQuota},
+			{"just fits", wtUSD, common.MaxWalletQuota - 1, 1, nil, wtUSD - 1, common.MaxWalletQuota},
+		} {
+			from, to := createReserveTestUser(t, c.from), createReserveTestUser(t, c.to)
+			err := DB.Transaction(func(tx *gorm.DB) error {
+				return moveWalletTipQuota(tx, from.Id, to.Id, c.quota, short, full)
+			})
+			assert.Equal(t, c.err, err, c.name)
+			assert.Equal(t, c.fromAfter, getUserQuotaFromDB(t, from.Id), c.name)
+			assert.Equal(t, c.toAfter, getUserQuotaFromDB(t, to.Id), c.name)
+		}
+	})
+}
+
 // raceTips runs the orders at the same time and counts the outcomes.
 func raceTips(t *testing.T, orders []WalletTipOrder, limits WalletTipLimits, refusals ...error) (made, replays int64, ids map[string]bool) {
 	t.Helper()
