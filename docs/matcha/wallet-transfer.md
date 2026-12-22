@@ -39,6 +39,9 @@ scopes. Both answer HTTP 200 with `{"success", "message", "code", "data"}`.
   unique per user. Sending the same key again returns the first transfer
   (`replayed: true`) and debits nothing, also while a model request is in
   progress; the same key with a different amount or destination is refused.
+  **After a timeout, always try again with the same key**, also when the query
+  endpoint answers that there is no such transfer: the first call may still be
+  running and only be recorded a moment later, and a new key would debit twice.
 
 Success:
 
@@ -153,6 +156,11 @@ Redis.
    runs as one instance (requests in progress are counted in memory). After
    changing it from `0`, wait until requests that started before are over, or
    restart, before switching transfers on.
+   Asynchronous jobs (video, music) are not counted: what such a job costs more
+   than was taken for it at the start is debited when it ends, and can take a
+   balance that was transferred out meanwhile below zero.
+   **If transfers are on already when this version is deployed, look at the
+   option first**: with `0` (or less) they stop working the moment it starts.
 3. Make sure the running image contains the commit that refuses Redis (fork
    commit "wallet transfer is off with Redis"); an image with only the earlier
    cache handling must not be switched on with Redis.
