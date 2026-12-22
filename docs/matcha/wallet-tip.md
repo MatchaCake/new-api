@@ -122,8 +122,9 @@ X-Security-Proof: <proof_token>
 **After a timeout or any unclear answer** send the same request again, or ask
 `by-key`: both wait for a request of the account that is still running, then
 return its tip (`replayed: true`) without a new confirmation, also when the
-voucher has expired. Keep the key until one of them has answered; a new key is a
-new tip. A confirmation is spent when it is checked; after a later refusal the
+voucher has expired. Neither can see a request that is still on its way to the
+site, so after `wallet_tip_not_found` try again **with the same key**: that never
+makes a second tip, a new key does. A confirmation is spent when it is checked; after a later refusal the
 user confirms again, with the same key.
 
 | code | meaning |
