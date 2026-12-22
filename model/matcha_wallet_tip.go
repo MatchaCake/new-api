@@ -9,6 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -168,10 +170,11 @@ func matchaSpentAndTippedTx(tx *gorm.DB, userId int, usedQuota int) (int64, erro
 // transfer out (matcha_wallet_transfer.go): nothing for an account without
 // tips; what it tipped; and for an account that ever received a tip its whole
 // spending as well, because otherwise a received tip could leave under the
-// name of paid quota that is long spent.
+// name of paid quota that is long spent. A tip taken back in full does not
+// count as received.
 func walletTransferTipDeductionTx(tx *gorm.DB, userId int) (int64, error) {
 	var received []int
-	if err := tx.Model(&MatchaWalletTip{}).Where("payee_id = ?", userId).Limit(1).Pluck("id", &received).Error; err != nil {
+	if err := tx.Model(&MatchaWalletTip{}).Where("payee_id = ? AND quota > reversed_quota", userId).Limit(1).Pluck("id", &received).Error; err != nil {
 		return 0, err
 	}
 	if len(received) == 0 {
@@ -343,12 +346,43 @@ func walletTipStep(step string) error {
 	return walletTipTestHook(step)
 }
 
-// lockWalletTipUsers locks both rows in ascending id order, so two accounts
-// tipping each other at the same time cannot deadlock. A missing account is
+// walletTipLockOrder is the order in which the two user rows are locked. It is
+// the same in both directions, so accounts tipping each other cannot deadlock:
+// lower id first, except that an invited account goes before its inviter, as
+// in the settlement of a top-up (settleTopUpQuota). Call it before the
+// transaction: on MySQL a read inside would fix the snapshot before the locks.
+func walletTipLockOrder(a, b int) ([]int, error) {
+	first, second := min(a, b), max(a, b)
+	var invited int64
+	if err := DB.Unscoped().Model(&User{}).Where("id = ? AND inviter_id = ?", second, first).Count(&invited).Error; err != nil {
+		return nil, err
+	}
+	if invited > 0 {
+		first, second = second, first
+	}
+	return []int{first, second}, nil
+}
+
+// walletTipTransaction runs fn in a transaction, and again when MySQL or
+// PostgreSQL rolled it back to resolve a deadlock.
+func walletTipTransaction(fn func(tx *gorm.DB) error) error {
+	var err error
+	for range 3 {
+		err = DB.Transaction(fn)
+		var mysqlErr *mysql.MySQLError
+		var pgErr *pgconn.PgError
+		if !(errors.As(err, &mysqlErr) && mysqlErr.Number == 1213) && !(errors.As(err, &pgErr) && pgErr.Code == "40P01") {
+			return err
+		}
+	}
+	return err
+}
+
+// lockWalletTipUsers locks the rows in the given order. A missing account is
 // absent from the result.
-func lockWalletTipUsers(tx *gorm.DB, a, b int) (map[int]User, error) {
+func lockWalletTipUsers(tx *gorm.DB, order []int) (map[int]User, error) {
 	users := make(map[int]User, 2)
-	for _, id := range []int{min(a, b), max(a, b)} {
+	for _, id := range order {
 		var user User
 		err := lockForUpdate(tx).Select("id", "role", "status", "quota", "used_quota", "deleted_at").Where("id = ?", id).First(&user).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -399,9 +433,14 @@ func CreateWalletTip(order WalletTipOrder, limits WalletTipLimits) (tip *MatchaW
 	if err != nil {
 		return nil, false, err
 	}
+	lockOrder, err := walletTipLockOrder(order.PayerId, order.PayeeId)
+	if err != nil {
+		return nil, false, err
+	}
 	var result MatchaWalletTip
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		users, err := lockWalletTipUsers(tx, order.PayerId, order.PayeeId)
+	err = walletTipTransaction(func(tx *gorm.DB) error {
+		replayed = false
+		users, err := lockWalletTipUsers(tx, lockOrder)
 		if err != nil {
 			return err
 		}
@@ -444,12 +483,13 @@ func CreateWalletTip(order WalletTipOrder, limits WalletTipLimits) (tip *MatchaW
 	})
 	if err != nil {
 		// A unique index can still refuse the row when the same request ran
-		// twice; report it as what it is.
+		// twice, and a commit can succeed although its answer got lost; report
+		// the tip that exists.
 		existing, ferr := FindWalletTip(order.PayerId, order.IdempotencyKey)
 		if ferr != nil || existing == nil {
 			return nil, false, err
 		}
-		result, replayed = *existing, true
+		result, replayed = *existing, existing.TipId != tipId
 	}
 	if replayed {
 		if !result.sameRequest(order.IdempotencyKey, order.Quota, order.PayeeId, order.Voucher.PetId) {

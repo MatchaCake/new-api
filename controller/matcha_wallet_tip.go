@@ -59,7 +59,7 @@ var walletTipErrors = []struct {
 	{model.ErrWalletTipMonthlyLimit, "wallet_tip_monthly_limit", "超过 30 天的打赏上限"},
 	{model.ErrWalletTipPayeeLimit, "wallet_tip_payee_limit", "这位作者今天收到的打赏已达上限"},
 	{model.ErrWalletTipPayeeUnavailable, "wallet_tip_payee_unavailable", "这位作者现在不能接收打赏"},
-	{model.ErrWalletTipPayerUnavailable, walletTipCodeFailed, "账号现在不能打赏"},
+	{model.ErrWalletTipPayerUnavailable, walletTipCodeFailed, "付款账号现在不可用"},
 	{model.ErrWalletTipFrozen, "wallet_tip_frozen", "这个账号的打赏功能已被停用"},
 	{model.ErrWalletTipIdempotency, "wallet_tip_idempotency_conflict", "这个请求编号已经用于另一笔打赏"},
 	{model.ErrWalletTipNotFound, walletTipCodeNotFound, "没有这笔打赏"},
@@ -182,6 +182,16 @@ func GetWalletTipAllowance(c *gin.Context) {
 	}})
 }
 
+// lockWalletTipPayer lets one tip request of an account run at a time. A
+// client that gave up waiting and sends the same request again, or asks by
+// key, then waits for the first request and learns what became of it, instead
+// of hearing that there is no tip while the first is still being written.
+func lockWalletTipPayer(userId int) (unlock func()) {
+	name := "wallet-tip:" + strconv.Itoa(userId)
+	LockOrder(name)
+	return func() { UnlockOrder(name) }
+}
+
 // CreateWalletTip makes one tip:
 //
 //	switch and format → earlier tip with this key → voucher → no request in
@@ -211,6 +221,7 @@ func CreateWalletTip(c *gin.Context) {
 		walletTipError(c, model.ErrWalletTipInvalid, nil)
 		return
 	}
+	defer lockWalletTipPayer(identity.UserID)()
 	quota := int(request.Quota)
 	earlier, err := model.ReplayWalletTip(identity.UserID, request.IdempotencyKey, quota, request.Voucher)
 	if err != nil {
@@ -281,13 +292,15 @@ func walletTipRefusalData(err error, userId int, limits model.WalletTipLimits) a
 }
 
 // GetWalletTipByKey answers whether the payer's request with this key made a
-// tip. It works while tipping is switched off.
+// tip, after any request of the account still in progress. It works while
+// tipping is switched off.
 func GetWalletTipByKey(c *gin.Context) {
 	key := c.Param("key")
 	if !model.ValidWalletTransferKey(key) {
 		walletTipError(c, model.ErrWalletTipInvalid, nil)
 		return
 	}
+	defer lockWalletTipPayer(c.GetInt("id"))()
 	tip, err := model.FindWalletTip(c.GetInt("id"), key)
 	if err == nil && (tip == nil || tip.IdempotencyKey != key) {
 		err = model.ErrWalletTipNotFound

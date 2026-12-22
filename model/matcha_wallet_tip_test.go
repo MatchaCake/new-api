@@ -339,6 +339,60 @@ func TestWalletTipRaces(t *testing.T) {
 	})
 }
 
+// A paid top-up updates the payer, then the inviter. Tips between the two in
+// both directions must not make either side fail.
+func TestWalletTipAndTopUpOfAnInvitedAccount(t *testing.T) {
+	forEachTipTestDB(t, func(t *testing.T) {
+		setAffRebateTestGlobals(t, 10)
+		operation_setting.Price = 7
+		for round := range 12 {
+			a, b := newTipAccount(t, 9*wtUSD, 9, 4), newTipAccount(t, 9*wtUSD, 9, 4)
+			invited, inviter := b, a // the inviter has the lower id, as usual
+			if round%3 == 0 {
+				invited, inviter = a, b
+			}
+			require.NoError(t, DB.Model(&User{}).Where("id = ?", invited.Id).Update("inviter_id", inviter.Id).Error)
+			tradeNo := "D" + common.GetRandomString(14)
+			require.NoError(t, DB.Create(&TopUp{UserId: invited.Id, Amount: 10, Money: 70, TradeNo: tradeNo, PaymentMethod: "alipay",
+				PaymentProvider: PaymentProviderEpay, Status: common.TopUpStatusPending}).Error)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
+				assert.NoError(t, err)
+			})
+			for i := range 3 {
+				wg.Go(func() {
+					_, _, err := CreateWalletTip(tipOrderFor(invited, inviter, wtUSD, fmt.Sprintf("up%d-%d", round, i)), tipTestLimits)
+					assert.NoError(t, err)
+				})
+				wg.Go(func() {
+					_, _, err := CreateWalletTip(tipOrderFor(inviter, invited, wtUSD, fmt.Sprintf("down%d-%d", round, i)), tipTestLimits)
+					assert.NoError(t, err)
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, 28*wtUSD, getUserQuotaFromDB(t, invited.Id)+getUserQuotaFromDB(t, inviter.Id))
+		}
+	})
+}
+
+// A request that fails while a tip with its key exists reports that tip
+// instead of the failure.
+func TestWalletTipFailureWithAnExistingTipIsAReplay(t *testing.T) {
+	forEachTipTestDB(t, func(t *testing.T) {
+		payer, author := newTipAccount(t, 10*wtUSD, 10, 4), newTipAccount(t, 0, 0, 0)
+		order := tipOrderFor(payer, author, wtUSD, "lost")
+		first, _, err := CreateWalletTip(order, tipTestLimits)
+		require.NoError(t, err)
+		setTipHook(t, func(string) error { return errors.New("connection lost") })
+		again, replayed, err := CreateWalletTip(order, tipTestLimits)
+		require.NoError(t, err)
+		assert.True(t, replayed)
+		assert.Equal(t, first.TipId, again.TipId)
+		assert.Equal(t, 9*wtUSD, getUserQuotaFromDB(t, payer.Id))
+	})
+}
+
 // Random tips, retries, reversals, freezes, transfers out and model spending
 // at the same time: whatever happens, no quota appears or disappears, no
 // balance goes below zero and nobody gives away more than they paid.
@@ -926,6 +980,26 @@ func TestWalletTransferAfterTips(t *testing.T) {
 		_, _, err = CreateWalletTransferOut(payer.Id, 7*wtUSD, "matcha-camera", wtKey("p2"), wtLimits)
 		require.NoError(t, err)
 		assert.Zero(t, tipAvailable(t, payer), "and the other way round")
+
+		// Taken back in full, a tip leaves no trace in the rule; in part, it does.
+		second := newTipAccount(t, 4*wtUSD, 4, 4)
+		require.NoError(t, IncreaseUserQuota(second.Id, 4*wtUSD, true))
+		UpdateUserUsedQuota(second.Id, 4*wtUSD)
+		giver := newTipAccount(t, 10*wtUSD, 10, 4)
+		assert.Equal(t, int64(4*wtUSD), transferable(second))
+		tip, _, err := CreateWalletTip(tipOrderFor(giver, second, wtUSD, "small"), tipTestLimits)
+		require.NoError(t, err)
+		assert.Zero(t, transferable(second))
+		_, err = ReverseWalletTip(tip.TipId, 1, common.RoleRootUser, "全额")
+		require.NoError(t, err)
+		assert.Equal(t, int64(4*wtUSD), transferable(second))
+		tip, _, err = CreateWalletTip(tipOrderFor(giver, second, wtUSD, "small2"), tipTestLimits)
+		require.NoError(t, err)
+		require.NoError(t, DB.Model(&User{}).Where("id = ?", second.Id).Update("quota", wtUSD/2).Error)
+		_, err = ReverseWalletTip(tip.TipId, 1, common.RoleRootUser, "部分")
+		require.NoError(t, err)
+		require.NoError(t, IncreaseUserQuota(second.Id, 4*wtUSD, true))
+		assert.Zero(t, transferable(second))
 
 		// New paid money is transferable again, received tips are not.
 		wtPaidTopUp(t, author.Id, PaymentProviderEpay, 2, 14, common.TopUpStatusSuccess)

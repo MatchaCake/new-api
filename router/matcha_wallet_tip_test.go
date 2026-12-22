@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -423,6 +424,27 @@ func TestWalletTipConfirmationOpensOnlyThisTip(t *testing.T) {
 		_, err = model.SetWalletTipFreeze(payer.id, common.RoleRootUser, &no, nil)
 		require.NoError(t, err)
 		try(t, payer, proof, "SECURITY_PROOF_CONSUMED")
+	})
+	t.Run("the same request sent again while the first runs", func(t *testing.T) {
+		payer := s.user(common.RoleCommonUser, 10)
+		proof := s.confirm(payer, "wallet.tip", tipContext(author, tipUSD, tipKey("p")))
+		request := tipBody(s.sign(s.voucherClaims(payer, author)), tipUSD, tipKey("p"))
+		bodies := make([]string, 6)
+		var wg sync.WaitGroup
+		for i := range bodies {
+			wg.Go(func() { _, bodies[i] = s.send(http.MethodPost, tipPath, payer.session, payer.id, proof, request) })
+		}
+		wg.Wait()
+		made := 0
+		for _, body := range bodies {
+			assert.True(t, gjson.Get(body, "success").Bool(), body)
+			assert.Equal(t, gjson.Get(bodies[0], "data.tip_id").String(), gjson.Get(body, "data.tip_id").String())
+			if !gjson.Get(body, "data.replayed").Bool() {
+				made++
+			}
+		}
+		assert.Equal(t, 1, made)
+		assert.Equal(t, 9*tipUSD, s.quota(payer))
 	})
 	t.Run("malformed context", func(t *testing.T) {
 		payer := s.user(common.RoleCommonUser, 10)

@@ -32,11 +32,16 @@ func ReverseWalletTip(tipId string, operatorId, operatorRole int, reason string)
 	if len(found) == 0 {
 		return nil, ErrWalletTipNotFound
 	}
+	lockOrder, err := walletTipLockOrder(found[0].PayerId, found[0].PayeeId)
+	if err != nil {
+		return nil, err
+	}
 	var tip MatchaWalletTip
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err = walletTipTransaction(func(tx *gorm.DB) error {
+		tip = MatchaWalletTip{}
 		// A deleted payee's balance can still be taken back.
 		withDeleted := tx.Unscoped().Session(&gorm.Session{})
-		users, err := lockWalletTipUsers(withDeleted, found[0].PayerId, found[0].PayeeId)
+		users, err := lockWalletTipUsers(withDeleted, lockOrder)
 		if err != nil {
 			return err
 		}
