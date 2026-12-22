@@ -74,7 +74,8 @@ UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
 
 1. the key is not used yet (otherwise: replay);
 2. balance ≥ amount;
-3. amount ≤ **paid total − already transferred**;
+3. amount ≤ **paid total − already transferred − tip deduction** (0 for an
+   account without tips, see `wallet-tip.md`);
 4. amount ≤ daily limit − transferred today (UTC+8 day);
 5. `UPDATE users SET quota = quota - amount WHERE id = ? AND quota >= amount`
    (the predicate alone keeps the balance from going negative);
