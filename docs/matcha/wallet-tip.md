@@ -171,7 +171,8 @@ attempt is in the audit log.
   (not with Redis or batch updates) and for deleted authors. A reversed tip still
   counts toward the limits.
 - `POST /api/matcha/wallet-tips/admin/freeze` `{"user_id": 7, "send": true, "receive": true}` (`user:write`):
-  `true` freezes, `false` allows, a missing side stays.
+  `true` freezes, `false` allows, a missing side stays. It stops tips and nothing
+  else: a frozen account can still transfer out and use models.
 - `GET /api/matcha/wallet-tips/admin/summary` (`billing:read`): totals, the ten
   authors with most payers in 30 days, and the reconciliation.
 
@@ -196,16 +197,34 @@ FROM matcha_wallet_tips ORDER BY id DESC LIMIT 20;
 
 The site has no refund function; refunds are made by hand. Order matters:
 
-1. freeze the account's sending;
+1. **disable the account.** Freezing its sending is not enough: it could still
+   transfer the money out (`wallet-transfer.md`) or spend it. A model request
+   already in progress goes on and is charged, so look at the balance again a
+   few minutes later;
 2. change the order's status in `top_ups` from `success` to `refunded`, so the
-   paid total falls;
+   paid total falls (by the whole order);
 3. subtract the credited quota with the normal administrator adjustment;
 4. if the balance did not cover it: list the tips the account sent after that
    payment and reverse them one by one, then adjust again;
-5. lift the freeze when done.
+5. enable the account when done; its user signs in again.
 
-Stolen account: disable or freeze both sides, then reverse. What could not be
-taken back is the operator's decision (administrator adjustment).
+Reversal and adjustment work on disabled accounts. What was transferred out
+(`matcha_wallet_transfers`) cannot be taken back here. If the account has pets in
+the gallery, desk-pets hides them once it learns that the author is disabled;
+they stay hidden after step 5 until somebody decides there.
+
+Stolen account: disable it **first**, for the same reason, and the accounts it
+tipped, which could spend what they got; then reverse. What could not be taken
+back is the operator's decision (administrator adjustment).
+
+### When paid quota is taken away without a refund
+
+The administrator adjustment changes the balance only; the order still counts
+as paid. Free quota the account has, or gets later, could then be tipped in place
+of what was taken, up to that amount. So together with the adjustment either
+change the order's status as in step 2, or, if the order has to stay, freeze the
+account's sending. The freeze does not cover transfer-out, which counts the same
+orders.
 
 ## Account-state query and public numbers
 
@@ -238,10 +257,33 @@ at most 120 s old. 404 until `MATCHA_PETS_STATUS_PUBLIC_KEYS` is set.
 Stop: `matcha_wallet_tip.enabled` = `false`. Works at once; lists, `by-key`,
 reversal and `summary` go on.
 
-Roll back the image: switch off first. An older image ignores both tables. **It
-also ignores the transfer-out deduction above**, so switch
-`matcha_wallet_transfer.enabled` off too if any tip was ever made. Do not drop
-the tables: they are the record, and a newer image needs them.
+A pet that is hidden or taken down gets no new vouchers, but one signed before
+can still be used until about 630 seconds after it was signed (ten minutes and
+30 seconds of clock tolerance). To stop tips to its author at once, freeze the
+author's receiving.
+
+Roll back the image, in this order:
+
+1. `matcha_wallet_tip.enabled` = `false`.
+2. If any tip was ever made: `matcha_wallet_transfer.enabled` = `false`, and leave
+   it off while the older image runs. An older image ignores the transfer-out
+   deduction above: quota that was tipped away still counts as transferable
+   there, and free quota or received tips could leave the site in its place.
+3. If the older image lacks the commit "desk tickets carry the audience the
+   client asks for" (when in doubt, do it): set `SYNC_TICKET_LEGACY_AUD=on` in
+   the `.env` of desk-sync (the sync service of Matcha Desk) and recreate its
+   container (`docker compose up -d`).
+   `docker exec desk-sync /tearoom-sync ctl status` must then say
+   `matcha-desk-remote tickets  accepted (SYNC_TICKET_LEGACY_AUD=on)`.
+   Such an image signs every desk ticket for `matcha-desk-remote`. With `auto`,
+   the default, desk-sync refuses those for good once it has taken the first
+   ticket for `matcha-desk-sync`, which the current image issues: nobody could
+   open a sync session any more. `on` takes both kinds, so it can be set early.
+4. Deploy the older image. It ignores both tables; do not drop them: they are the
+   record, and a newer image needs them.
+
+Forward again: deploy the newer image, set `SYNC_TICKET_LEGACY_AUD` back to
+`auto`, then the options.
 
 ## Tests
 
