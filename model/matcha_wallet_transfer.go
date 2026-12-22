@@ -23,7 +23,8 @@ import (
 //
 //   - the balance covers the amount;
 //   - the amount fits what the user paid for: credited quota of successful
-//     paid top-ups minus everything already transferred out;
+//     paid top-ups minus everything already transferred out and minus what
+//     tips take off (walletTransferTipDeductionTx, 0 without tips);
 //   - the amount fits the per-account daily limit (Asia/Shanghai day);
 //   - (user_id, idempotency_key) is unique, so a retried request returns the
 //     first transfer instead of debiting twice.
@@ -211,7 +212,9 @@ type WalletTransferAllowance struct {
 	PaidQuota      int64 `json:"paid_quota"`
 	Transferred    int64 `json:"transferred"`
 	TransferredDay int64 `json:"transferred_today"`
-	Available      int64 `json:"available"`
+	// TipDeduction is 0 for an account without tips (matcha_wallet_tip.go).
+	TipDeduction int64 `json:"tip_deduction"`
+	Available    int64 `json:"available"`
 }
 
 func walletTransferAllowanceTx(tx *gorm.DB, userId int, balance int, dailyLimitQuota int, now int64) (WalletTransferAllowance, error) {
@@ -230,7 +233,10 @@ func walletTransferAllowanceTx(tx *gorm.DB, userId int, balance int, dailyLimitQ
 	if a.TransferredDay, err = walletTransferSumTx(tx, userId, walletTransferDayStart(now)); err != nil {
 		return a, err
 	}
-	a.Available = min(int64(balance), a.PaidQuota-a.Transferred, int64(dailyLimitQuota)-a.TransferredDay)
+	if a.TipDeduction, err = walletTransferTipDeductionTx(tx, userId); err != nil {
+		return a, err
+	}
+	a.Available = min(int64(balance), a.PaidQuota-a.Transferred-a.TipDeduction, int64(dailyLimitQuota)-a.TransferredDay)
 	if a.Available < 0 {
 		a.Available = 0
 	}
@@ -276,7 +282,7 @@ func walletTransferCheck(quota int, balance int, allowance WalletTransferAllowan
 	switch {
 	case quota > balance:
 		return ErrWalletTransferInsufficient
-	case int64(quota) > allowance.PaidQuota-allowance.Transferred:
+	case int64(quota) > allowance.PaidQuota-allowance.Transferred-allowance.TipDeduction:
 		return ErrWalletTransferExceedsPaid
 	case int64(quota) > int64(limits.DailyLimitQuota)-allowance.TransferredDay:
 		return ErrWalletTransferDailyLimit

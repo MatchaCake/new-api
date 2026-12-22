@@ -20,7 +20,8 @@ import (
 // on those too. The tables start out empty.
 func forEachMatchaTestDB(t *testing.T, fn func(t *testing.T)) {
 	t.Helper()
-	tables := []any{&User{}, &TopUp{}, &Log{}, &SubscriptionOrder{}, &MatchaWalletTransfer{}, &MatchaPublicId{}}
+	tables := []any{&User{}, &TopUp{}, &Log{}, &SubscriptionOrder{}, &MatchaWalletTransfer{}, &MatchaPublicId{},
+		&MatchaWalletTip{}, &Redemption{}, &Checkin{}, &MatchaTrialPackOrder{}, &SubscriptionPlan{}, &UserSubscription{}}
 	run := func(name string, dbType common.DatabaseType, open func(t *testing.T) *gorm.DB) {
 		t.Run(name, func(t *testing.T) {
 			db := open(t)
