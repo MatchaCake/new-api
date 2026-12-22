@@ -2,15 +2,19 @@ package controller
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -19,6 +23,8 @@ import (
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -314,4 +320,227 @@ func TestWalletTransferOffWithRedis(t *testing.T) {
 		assert.Equal(t, 10*wtCtlUSD, wtQuota(t, db, 6), "warm=%v", warm)
 		assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"), "warm=%v", warm)
 	}
+}
+
+// forEachWalletTransferDB runs fn with the feature on, on SQLite and, when
+// MATCHA_TEST_POSTGRES_DSN / MATCHA_TEST_MYSQL_DSN point at throwaway servers,
+// on those too. The tables start out empty.
+func forEachWalletTransferDB(t *testing.T, fn func(t *testing.T, db *gorm.DB)) {
+	t.Helper()
+	for _, server := range []struct {
+		name, env string
+		dbType    common.DatabaseType
+		dialect   func(dsn string) gorm.Dialector
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite, nil},
+		{"postgres", "MATCHA_TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL, postgres.Open},
+		{"mysql", "MATCHA_TEST_MYSQL_DSN", common.DatabaseTypeMySQL, mysql.Open},
+	} {
+		t.Run(server.name, func(t *testing.T) {
+			db := setupWalletTransferControllerTest(t)
+			if server.env != "" {
+				dsn := os.Getenv(server.env)
+				if dsn == "" {
+					t.Skip(server.env + " not set")
+				}
+				var err error
+				db, err = gorm.Open(server.dialect(dsn), &gorm.Config{})
+				require.NoError(t, err)
+				oldDB, oldLogDB := model.DB, model.LOG_DB
+				model.DB, model.LOG_DB = db, db
+				common.SetDatabaseTypes(server.dbType, server.dbType)
+				t.Cleanup(func() {
+					model.DB, model.LOG_DB = oldDB, oldLogDB
+					common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+					if sqlDB, err := db.DB(); err == nil {
+						_ = sqlDB.Close()
+					}
+				})
+				for _, table := range []any{&model.User{}, &model.TopUp{}, &model.Log{}, &model.MatchaWalletTransfer{}, &model.MatchaWalletTip{}} {
+					require.NoError(t, db.AutoMigrate(table))
+					require.NoError(t, db.Unscoped().Where("1 = 1").Delete(table).Error)
+				}
+			}
+			setMatchaOptionForTest(t, "matcha_concurrency.max_in_flight_per_user", "5", "5")
+			setMatchaOptionForTest(t, "matcha_funding_precheck.enabled", "false", "true")
+			enableWalletTransfer(t)
+			fn(t, db)
+		})
+	}
+}
+
+func setMatchaOptionForTest(t *testing.T, key, value, restore string) {
+	t.Helper()
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: value}))
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: restore})) })
+}
+
+// wtModelRequest sends a model request of the account through the real gate
+// and returns its status; during runs while the request holds its slot.
+func wtModelRequest(userId int, during func()) int {
+	engine := gin.New()
+	engine.POST("/v1/chat/completions", middleware.RouteTag("relay"), func(c *gin.Context) { c.Set("id", userId) },
+		middleware.MatchaModelRequestGate(), func(c *gin.Context) { during() })
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	return recorder.Code
+}
+
+// A model request in progress may have started on the balance that would be
+// transferred out. An answer already earned is given all the same.
+func TestWalletTransferWaitsForModelRequests(t *testing.T) {
+	const waiting = "camera-aaaaaaaaaaaaaaaa"
+	forEachWalletTransferDB(t, func(t *testing.T, db *gorm.DB) {
+		wtCtlUser(t, db, 7, 10*wtCtlUSD, 10)
+		first, raw := wtCall(t, http.MethodPost, 7, wtBody(2*wtCtlUSD, wtCtlKey), "")
+		require.True(t, first.Success, raw)
+
+		require.Equal(t, http.StatusOK, wtModelRequest(7, func() {
+			_, raw := wtCall(t, http.MethodPost, 7, wtBody(8*wtCtlUSD, waiting), "")
+			assert.JSONEq(t, `{"success":false,"code":"wallet_transfer_requests_in_progress","message":"有请求还在进行，等它结束再转","data":null}`, raw)
+			assert.Equal(t, 8*wtCtlUSD, wtQuota(t, db, 7))
+
+			again, raw := wtCall(t, http.MethodPost, 7, wtBody(2*wtCtlUSD, wtCtlKey), "")
+			require.True(t, again.Success, raw)
+			assert.Equal(t, true, again.Data["replayed"])
+			assert.Equal(t, first.Data["receipt"], again.Data["receipt"])
+			assert.Equal(t, first.Data["signature"], again.Data["signature"])
+			other, raw := wtCall(t, http.MethodPost, 7, wtBody(3*wtCtlUSD, wtCtlKey), "")
+			assert.Equal(t, "wallet_transfer_idempotency_conflict", other.Code, raw)
+
+			assert.Equal(t, 8*wtCtlUSD, wtQuota(t, db, 7))
+			assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"))
+		}))
+
+		// The refused request goes through once the model request is over.
+		done, raw := wtCall(t, http.MethodPost, 7, wtBody(8*wtCtlUSD, waiting), "")
+		require.True(t, done.Success, raw)
+		assert.Equal(t, false, done.Data["replayed"])
+		assert.Zero(t, wtQuota(t, db, 7))
+	})
+}
+
+// The first request with a key can finish, and a model request start, between
+// the retry's look for that key and its hold.
+func TestWalletTransferRetryOvertakenByTheFirstRequest(t *testing.T) {
+	forEachWalletTransferDB(t, func(t *testing.T, db *gorm.DB) {
+		wtCtlUser(t, db, 7, 10*wtCtlUSD, 10)
+		finish, modelRequest := make(chan struct{}), make(chan int, 1)
+		looked := false
+		require.NoError(t, db.Callback().Query().After("gorm:after_query").Register("test:overtake", func(tx *gorm.DB) {
+			if looked || tx.Statement.Table != "matcha_wallet_transfers" {
+				return
+			}
+			looked = true
+			_, replayed, err := model.CreateWalletTransferOut(7, 4*wtCtlUSD, "matcha-camera", wtCtlKey, model.WalletTransferLimits{DailyLimitQuota: 50 * wtCtlUSD})
+			assert.NoError(t, err)
+			assert.False(t, replayed)
+			started := make(chan struct{})
+			go func() { modelRequest <- wtModelRequest(7, func() { close(started); <-finish }) }()
+			select {
+			case <-started:
+			case status := <-modelRequest: // refused
+				modelRequest <- status
+			}
+		}))
+		r, raw := wtCall(t, http.MethodPost, 7, wtBody(4*wtCtlUSD, wtCtlKey), "")
+		close(finish)
+		assert.Equal(t, http.StatusOK, <-modelRequest)
+		require.True(t, looked)
+		require.True(t, r.Success, raw)
+		assert.Equal(t, true, r.Data["replayed"])
+		assert.Equal(t, 6*wtCtlUSD, wtQuota(t, db, 7))
+		assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"))
+	})
+}
+
+// Model requests stay out while the balance moves, and get in again whatever
+// became of the transfer.
+func TestWalletTransferHoldsModelRequestsOnlyMeanwhile(t *testing.T) {
+	forEachWalletTransferDB(t, func(t *testing.T, db *gorm.DB) {
+		wtCtlUser(t, db, 7, 10*wtCtlUSD, 6)
+		meanwhile := 0
+		var interrupt func(tx *gorm.DB)
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:meanwhile", func(tx *gorm.DB) {
+			if tx.Statement.Table == "matcha_wallet_transfers" {
+				meanwhile = wtModelRequest(7, func() {})
+				interrupt(tx)
+			}
+		}))
+		transfer := func(quota int, key string) string {
+			r, raw := wtCall(t, http.MethodPost, 7, wtBody(quota, "camera-"+strings.Repeat(key, 16)), "")
+			assert.Equal(t, r.Success, r.Code == "", raw)
+			return r.Code
+		}
+		for _, c := range []struct {
+			name, code string
+			quota      int
+			dailyLimit string
+			interrupt  func(tx *gorm.DB)
+			moves      bool
+		}{
+			{"balance", "wallet_transfer_insufficient_balance", 11 * wtCtlUSD, "50", nil, false},
+			{"paid", "wallet_transfer_exceeds_paid", 7 * wtCtlUSD, "50", nil, false},
+			{"daily", "wallet_transfer_daily_limit", 2 * wtCtlUSD, "1", nil, false},
+			{"database", "wallet_transfer_failed", 2 * wtCtlUSD, "50", func(tx *gorm.DB) { _ = tx.AddError(errors.New("injected")) }, true},
+			{"panic", "", 2 * wtCtlUSD, "50", func(*gorm.DB) { panic("injected") }, true},
+			{"success", "", 2 * wtCtlUSD, "50", func(*gorm.DB) {}, true},
+		} {
+			meanwhile, interrupt = 0, c.interrupt
+			setWalletTransferOptionsForTest(t, map[string]string{"daily_limit": c.dailyLimit})
+			if c.name == "panic" {
+				assert.PanicsWithValue(t, "injected", func() { transfer(c.quota, c.name[:1]) })
+			} else {
+				assert.Equal(t, c.code, transfer(c.quota, c.name[:1]), c.name)
+			}
+			if c.moves {
+				assert.Equal(t, http.StatusTooManyRequests, meanwhile, c.name)
+			}
+			assert.Equal(t, http.StatusOK, wtModelRequest(7, func() {}), "%s: nothing left behind", c.name)
+			want := 10 * wtCtlUSD
+			if c.name == "success" {
+				want = 8 * wtCtlUSD
+			}
+			assert.Equal(t, want, wtQuota(t, db, 7), c.name)
+		}
+		// The refusal while a model request is in progress leaves nothing either.
+		wtModelRequest(7, func() {
+			assert.Equal(t, "wallet_transfer_requests_in_progress", transfer(wtCtlUSD, "w"))
+			assert.Equal(t, http.StatusOK, wtModelRequest(7, func() {}))
+		})
+		assert.Equal(t, http.StatusOK, wtModelRequest(7, func() {}))
+	})
+}
+
+// With matcha_concurrency.max_in_flight_per_user = 0 nobody knows whether a
+// request is in progress: transfers are off, exactly when tips are.
+func TestWalletTransferOffWhenRequestsAreNotCounted(t *testing.T) {
+	forEachWalletTransferDB(t, func(t *testing.T, db *gorm.DB) {
+		public, _, err := ed25519.GenerateKey(nil)
+		require.NoError(t, err)
+		t.Setenv(common.MatchaPetsVoucherPublicKeysEnv, "v1:"+base64.RawURLEncoding.EncodeToString(public))
+		setMatchaOptionForTest(t, "matcha_wallet_tip.enabled", "true", "false")
+		wtCtlUser(t, db, 7, 10*wtCtlUSD, 10)
+		first, raw := wtCall(t, http.MethodPost, 7, wtBody(wtCtlUSD, wtCtlKey), "")
+		require.True(t, first.Success, raw)
+
+		for limit, counted := range map[string]bool{"0": false, "-1": false, "1": true} {
+			setMatchaOptionForTest(t, "matcha_concurrency.max_in_flight_per_user", limit, "5")
+			_, transfers := walletTransferEnabled()
+			_, tips := activeWalletTipLimits()
+			assert.Equal(t, []bool{counted, counted}, []bool{transfers, tips}, limit)
+		}
+
+		setMatchaOptionForTest(t, "matcha_concurrency.max_in_flight_per_user", "0", "5")
+		for _, body := range []string{wtBody(wtCtlUSD, "camera-aaaaaaaaaaaaaaaa"), wtBody(wtCtlUSD, wtCtlKey), "not json"} {
+			r, raw := wtCall(t, http.MethodPost, 7, body, "")
+			assert.Equal(t, "wallet_transfer_disabled", r.Code, raw)
+		}
+		assert.Equal(t, 9*wtCtlUSD, wtQuota(t, db, 7))
+		assert.Equal(t, int64(1), wtCount(t, db, "matcha_wallet_transfers"))
+		// As with tips, a transfer already made can still be asked for.
+		q, raw := wtCall(t, http.MethodGet, 7, "", wtCtlKey)
+		require.True(t, q.Success, raw)
+		assert.Equal(t, first.Data["receipt"], q.Data["receipt"])
+	})
 }

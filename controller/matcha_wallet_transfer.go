@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -26,21 +27,25 @@ import (
 // feature is off (option off, invalid options, or no signing key) both answer
 // code wallet_transfer_disabled before reading the request body, and nothing
 // is written. With Redis both endpoints answer that whatever the option says;
-// in batch-update mode the transfer endpoint does.
+// in batch-update mode, or when requests in progress are not counted, the
+// transfer endpoint does.
 
 const (
-	walletTransferCodeDisabled         = "wallet_transfer_disabled"
-	walletTransferCodeInvalid          = "wallet_transfer_invalid_request"
-	walletTransferCodeDestination      = "wallet_transfer_destination_not_allowed"
-	walletTransferCodeInsufficient     = "wallet_transfer_insufficient_balance"
-	walletTransferCodeExceedsPaid      = "wallet_transfer_exceeds_paid"
-	walletTransferCodeDailyLimit       = "wallet_transfer_daily_limit"
-	walletTransferCodeIdempotencyReuse = "wallet_transfer_idempotency_conflict"
-	walletTransferCodeNotFound         = "wallet_transfer_not_found"
-	walletTransferCodeFailed           = "wallet_transfer_failed"
+	walletTransferCodeDisabled           = "wallet_transfer_disabled"
+	walletTransferCodeInvalid            = "wallet_transfer_invalid_request"
+	walletTransferCodeDestination        = "wallet_transfer_destination_not_allowed"
+	walletTransferCodeRequestsInProgress = "wallet_transfer_requests_in_progress"
+	walletTransferCodeInsufficient       = "wallet_transfer_insufficient_balance"
+	walletTransferCodeExceedsPaid        = "wallet_transfer_exceeds_paid"
+	walletTransferCodeDailyLimit         = "wallet_transfer_daily_limit"
+	walletTransferCodeIdempotencyReuse   = "wallet_transfer_idempotency_conflict"
+	walletTransferCodeNotFound           = "wallet_transfer_not_found"
+	walletTransferCodeFailed             = "wallet_transfer_failed"
 
 	walletTransferMaxBody = 4 << 10
 )
+
+var errWalletTransferRequestsInProgress = errors.New("model requests in progress")
 
 type walletTransferRequest struct {
 	Quota          int64  `json:"quota"`
@@ -52,13 +57,38 @@ func walletTransferFail(c *gin.Context, code string, message string, data any) {
 	c.JSON(http.StatusOK, gin.H{"success": false, "message": message, "code": code, "data": data})
 }
 
-// walletTransferEnabled is the single gate for both endpoints.
+// walletTransferEnabled is the gate for new transfers.
 func walletTransferEnabled() (operation_setting.MatchaWalletTransferSetting, bool) {
 	s := operation_setting.GetMatchaWalletTransferSetting()
 	// Batch-update mode delays debits reaching the database, and with Redis
 	// relay requests spend from a cached balance a transfer cannot keep
-	// right; transfers stay off in both (the model refuses too).
-	return s, s.Active() && model.WalletTransferSigningReady() && !common.BatchUpdateEnabled && !common.RedisEnabled
+	// right; transfers stay off in both (the model refuses too). Without a
+	// count of requests in progress nobody can tell whether one is running, so
+	// transfers are off then as well, like tips (activeWalletTipLimits).
+	return s, s.Active() && model.WalletTransferSigningReady() && !common.BatchUpdateEnabled && !common.RedisEnabled &&
+		middleware.MatchaModelRequestsCounted()
+}
+
+// walletTransferOut makes the transfer while no model request of the account
+// is in progress: such a request may have started on the balance that would
+// leave (middleware.MatchaHoldModelRequests). A transfer this key already made
+// moves nothing and is returned whatever is in progress.
+func walletTransferOut(userId int, quota int, destination string, key string, limits model.WalletTransferLimits) (transfer *model.MatchaWalletTransfer, replayed bool, err error) {
+	earlier, err := model.ReplayWalletTransfer(userId, key, quota, destination)
+	if err != nil || earlier != nil {
+		return earlier, true, err
+	}
+	release, free := middleware.MatchaHoldModelRequests(userId)
+	if !free {
+		// The first request with this key may have finished since the look
+		// above, and a model request started right after it.
+		if earlier, err = model.ReplayWalletTransfer(userId, key, quota, destination); err != nil || earlier != nil {
+			return earlier, true, err
+		}
+		return nil, false, errWalletTransferRequestsInProgress
+	}
+	defer release()
+	return model.CreateWalletTransferOut(userId, quota, destination, key, limits)
 }
 
 func walletTransferDailyLimitQuota(s operation_setting.MatchaWalletTransferSetting) int {
@@ -127,11 +157,13 @@ func WalletTransferOut(c *gin.Context) {
 		return
 	}
 	limits := model.WalletTransferLimits{DailyLimitQuota: walletTransferDailyLimitQuota(setting)}
-	transfer, replayed, err := model.CreateWalletTransferOut(userId, int(quota64), req.Destination, req.IdempotencyKey, limits)
+	transfer, replayed, err := walletTransferOut(userId, int(quota64), req.Destination, req.IdempotencyKey, limits)
 	if err != nil {
 		code := walletTransferCodeFailed
 		message := "transfer failed"
 		switch {
+		case errors.Is(err, errWalletTransferRequestsInProgress):
+			code, message = walletTransferCodeRequestsInProgress, "有请求还在进行，等它结束再转"
 		case errors.Is(err, model.ErrWalletTransferInvalid):
 			code, message = walletTransferCodeInvalid, "invalid request"
 		case errors.Is(err, model.ErrWalletTransferIdempotencyKeyUsed):
