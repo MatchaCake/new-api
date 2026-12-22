@@ -93,3 +93,88 @@ func TestConcurrentRequestsNeverGetMoreSlotsThanTheLimit(t *testing.T) {
 	assert.Equal(t, int64(limit), peak.Load())
 	assert.Zero(t, MatchaInFlightRequests(4242))
 }
+
+// While an account's balance is being tipped away it gets no model request,
+// and with a model request in progress no balance is tipped away.
+func TestHoldAndModelRequestsExcludeEachOther(t *testing.T) {
+	inHandler := make(chan struct{}, 1)
+	finish := make(chan struct{})
+	engine := gateEngine(t, func(c *gin.Context) {
+		inHandler <- struct{}{}
+		<-finish
+	})
+	request := func() int {
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+		return recorder.Code
+	}
+	release, ok := MatchaHoldModelRequests(4242)
+	require.True(t, ok)
+	second, ok := MatchaHoldModelRequests(4242)
+	require.True(t, ok, "holds may overlap")
+	assert.Equal(t, http.StatusTooManyRequests, request())
+	release()
+	assert.Equal(t, http.StatusTooManyRequests, request(), "still held once")
+	other, ok := MatchaHoldModelRequests(4343)
+	require.True(t, ok, "other accounts are separate")
+	other()
+	second()
+
+	done := make(chan int)
+	go func() { done <- request() }()
+	<-inHandler
+	_, ok = MatchaHoldModelRequests(4242)
+	assert.False(t, ok)
+	close(finish)
+	assert.Equal(t, http.StatusOK, <-done)
+	release, ok = MatchaHoldModelRequests(4242)
+	require.True(t, ok)
+	release()
+	assert.Empty(t, matchaInFlight.holds)
+	assert.Empty(t, matchaInFlight.counts)
+
+	// With the limit off nothing is counted, so nothing can be held.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"matcha_concurrency.max_in_flight_per_user": "0"}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"matcha_concurrency.max_in_flight_per_user": "5"}))
+	})
+	assert.False(t, MatchaModelRequestsCounted())
+	_, ok = MatchaHoldModelRequests(4242)
+	assert.False(t, ok)
+}
+
+func TestHoldNeverOverlapsAModelRequest(t *testing.T) {
+	var requests, holds atomic.Int64
+	var overlaps atomic.Int64
+	engine := gateEngine(t, func(c *gin.Context) {
+		requests.Add(1)
+		if holds.Load() > 0 {
+			overlaps.Add(1)
+		}
+		requests.Add(-1)
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 300 {
+				engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+			}
+		})
+		wg.Go(func() {
+			for range 300 {
+				release, ok := MatchaHoldModelRequests(4242)
+				if !ok {
+					continue
+				}
+				holds.Add(1)
+				if requests.Load() > 0 {
+					overlaps.Add(1)
+				}
+				holds.Add(-1)
+				release()
+			}
+		})
+	}
+	wg.Wait()
+	assert.Zero(t, overlaps.Load())
+}
