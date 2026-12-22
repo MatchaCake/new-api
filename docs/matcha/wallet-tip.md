@@ -203,9 +203,12 @@ The site has no refund function; refunds are made by hand. Order matters:
    few minutes later;
 2. change the order's status in `top_ups` from `success` to `refunded`, so the
    paid total falls (by the whole order);
-3. subtract the credited quota with the normal administrator adjustment;
-4. if the balance did not cover it: list the tips the account sent after that
-   payment and reverse them one by one, then adjust again;
+3. subtract the credited quota with the normal administrator adjustment. It
+   takes the whole amount, also from a balance that does not cover it: the
+   balance is then below 0;
+4. if it is: list the tips the account sent after that payment and reverse them
+   one by one, newest first, until the balance is back at 0 or none is left.
+   **Do not subtract again**, step 3 took everything already;
 5. enable the account when done; its user signs in again.
 
 Reversal and adjustment work on disabled accounts. What was transferred out
