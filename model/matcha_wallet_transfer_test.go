@@ -41,8 +41,11 @@ var wtLimits = WalletTransferLimits{DailyLimitQuota: 50 * wtUSD}
 func setupWalletTransferTest(t *testing.T) ed25519.PublicKey {
 	t.Helper()
 	truncateTables(t)
-	require.NoError(t, DB.AutoMigrate(&MatchaWalletTransfer{}))
-	t.Cleanup(func() { DB.Exec("DELETE FROM matcha_wallet_transfers") })
+	require.NoError(t, DB.AutoMigrate(&MatchaWalletTransfer{}, &MatchaWalletTip{}))
+	t.Cleanup(func() {
+		DB.Exec("DELETE FROM matcha_wallet_transfers")
+		DB.Exec("DELETE FROM matcha_wallet_tips")
+	})
 	setWalletTransferTestUnits(t)
 	resetBatchUpdateTestState(t)
 	pub, priv, err := ed25519.GenerateKey(nil)
@@ -537,8 +540,8 @@ func withWalletTransferDB(t *testing.T, db *gorm.DB, dbType common.DatabaseType)
 		DB, LOG_DB = oldDB, oldLog
 		common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	})
-	require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &Log{}, &MatchaWalletTransfer{}))
-	for _, table := range []string{"matcha_wallet_transfers", "top_ups", "logs", "users"} {
+	require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &Log{}, &MatchaWalletTransfer{}, &MatchaWalletTip{}))
+	for _, table := range []string{"matcha_wallet_tips", "matcha_wallet_transfers", "top_ups", "logs", "users"} {
 		require.NoError(t, db.Exec("DELETE FROM "+table).Error)
 	}
 }

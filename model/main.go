@@ -389,8 +389,9 @@ func migrateDB() error {
 	if err := DB.AutoMigrate(&MatchaWalletTransfer{}); err != nil {
 		return err
 	}
-	// Fork: public account numbers (matcha_public_id.go).
-	if err := DB.AutoMigrate(&MatchaPublicId{}); err != nil {
+	// Fork: public account numbers (matcha_public_id.go) and tips
+	// (matcha_wallet_tip.go).
+	if err := DB.AutoMigrate(&MatchaPublicId{}, &MatchaWalletTip{}); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
