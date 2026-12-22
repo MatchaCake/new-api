@@ -33,18 +33,41 @@ const ErrorCodeTooManyConcurrentRequests = "too_many_concurrent_requests"
 type inFlightCounter struct {
 	mu     sync.Mutex
 	counts map[int]int
+	// holds marks accounts whose balance is being tipped away right now
+	// (MatchaHoldModelRequests); they get no slot until that is done.
+	holds map[int]int
 }
 
-var matchaInFlight = &inFlightCounter{counts: map[int]int{}}
+var matchaInFlight = &inFlightCounter{counts: map[int]int{}, holds: map[int]int{}}
 
 func (l *inFlightCounter) acquire(userId, limit int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.counts[userId] >= limit {
+	if l.counts[userId] >= limit || l.holds[userId] > 0 {
 		return false
 	}
 	l.counts[userId]++
 	return true
+}
+
+func (l *inFlightCounter) hold(userId int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts[userId] > 0 {
+		return false
+	}
+	l.holds[userId]++
+	return true
+}
+
+func (l *inFlightCounter) unhold(userId int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.holds[userId] <= 1 {
+		delete(l.holds, userId)
+		return
+	}
+	l.holds[userId]--
 }
 
 func (l *inFlightCounter) release(userId int) {
@@ -63,6 +86,24 @@ func MatchaInFlightRequests(userId int) int {
 	matchaInFlight.mu.Lock()
 	defer matchaInFlight.mu.Unlock()
 	return matchaInFlight.counts[userId]
+}
+
+// MatchaHoldModelRequests keeps the account's model requests out while its
+// balance is moved: a request may start on a balance above the trust threshold
+// without reserving anything, so none may be in progress and none may start
+// until release is called (they get the 429 above). ok is false when a request
+// is in progress, or when requests are not counted because the limit is off.
+// Several holds of one account may overlap.
+func MatchaHoldModelRequests(userId int) (release func(), ok bool) {
+	if !MatchaModelRequestsCounted() || !matchaInFlight.hold(userId) {
+		return nil, false
+	}
+	return func() { matchaInFlight.unhold(userId) }, true
+}
+
+// MatchaModelRequestsCounted reports whether requests in progress are counted.
+func MatchaModelRequestsCounted() bool {
+	return operation_setting.GetMatchaConcurrencySetting().MaxInFlightPerUser > 0
 }
 
 // TooManyConcurrentRequestsMessage is the bilingual text of the 429.
