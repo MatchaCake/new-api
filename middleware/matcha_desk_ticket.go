@@ -9,6 +9,8 @@ import (
 
 func init() {
 	accessTokenRouteRules["POST /api/user/self/desk-remote-ticket"] = accessTokenSessionRule
+	// Opened by the desk-pets service's signature, never by a user credential.
+	accessTokenRouteRules["POST /api/matcha/desk-pets/account-states"] = accessTokenSessionRule
 }
 
 func MatchaDeskTicketGate(c *gin.Context) {
