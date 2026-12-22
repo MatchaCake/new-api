@@ -33,8 +33,9 @@ const ErrorCodeTooManyConcurrentRequests = "too_many_concurrent_requests"
 type inFlightCounter struct {
 	mu     sync.Mutex
 	counts map[int]int
-	// holds marks accounts whose balance is being tipped away right now
-	// (MatchaHoldModelRequests); they get no slot until that is done.
+	// holds marks accounts whose balance is being tipped away or transferred
+	// out right now (MatchaHoldModelRequests); they get no slot until that is
+	// done.
 	holds map[int]int
 }
 

@@ -273,6 +273,20 @@ func sameWalletTransferRequest(t *MatchaWalletTransfer, quota int, destination s
 	return t.Quota == quota && t.Destination == destination
 }
 
+// ReplayWalletTransfer returns the transfer an earlier request with this key
+// made, nil when there is none, or ErrWalletTransferIdempotencyKeyUsed when
+// that request was for another amount or destination.
+func ReplayWalletTransfer(userId int, key string, quota int, destination string) (*MatchaWalletTransfer, error) {
+	existing, err := FindWalletTransfer(userId, key)
+	if err != nil || existing == nil {
+		return nil, err
+	}
+	if !sameWalletTransferRequest(existing, quota, destination) {
+		return nil, ErrWalletTransferIdempotencyKeyUsed
+	}
+	return existing, nil
+}
+
 // walletTransferTestHookAfterDebit, when set by tests, runs inside the
 // transaction after the balance was debited; an error rolls everything back.
 var walletTransferTestHookAfterDebit func(tx *gorm.DB) error
@@ -309,7 +323,8 @@ func walletTransferModeSupported() bool {
 // CreateWalletTransferOut debits quota from the user and records the
 // transfer, or returns the earlier transfer made with the same idempotency key
 // (replayed = true, nothing debited). The caller has already checked that the
-// feature is on, the signing key is loaded and the destination is allowed.
+// feature is on, the signing key is loaded and the destination is allowed, and
+// keeps the account's model requests out meanwhile.
 func CreateWalletTransferOut(userId int, quota int, destination string, key string, limits WalletTransferLimits) (transfer *MatchaWalletTransfer, replayed bool, err error) {
 	if userId <= 0 || quota <= 0 || quota > WalletTransferMaxQuota || destination == "" ||
 		!ValidWalletTransferKey(key) || limits.DailyLimitQuota <= 0 {
@@ -320,13 +335,8 @@ func CreateWalletTransferOut(userId int, quota int, destination string, key stri
 		return nil, false, ErrWalletTransferUnavailable
 	}
 	// Fast path for retries: no lock, no debit.
-	if existing, err := FindWalletTransfer(userId, key); err != nil {
-		return nil, false, err
-	} else if existing != nil {
-		if !sameWalletTransferRequest(existing, quota, destination) {
-			return nil, false, ErrWalletTransferIdempotencyKeyUsed
-		}
-		return existing, true, nil
+	if existing, err := ReplayWalletTransfer(userId, key, quota, destination); err != nil || existing != nil {
+		return existing, existing != nil, err
 	}
 	transferId, err := newWalletTransferId()
 	if err != nil {

@@ -12,6 +12,12 @@ empty table `matcha_wallet_transfers`).
 whatever the options say: both endpoints answer `wallet_transfer_disabled`, and
 nothing is written, debited or cached (see "Why not with Redis" below).
 
+**Not available while requests are not counted.** With
+`matcha_concurrency.max_in_flight_per_user` at `0` nobody can tell whether the
+account has a model request in progress, so `POST …/transfer-out` answers
+`wallet_transfer_disabled`, as tipping does (`wallet-tip.md`). The query endpoint
+goes on.
+
 The site only debits quota and signs a receipt. What a transfer is worth at the
 destination (the exchange rate) is decided by the destination, not here.
 
@@ -31,8 +37,8 @@ scopes. Both answer HTTP 200 with `{"success", "message", "code", "data"}`.
   500000 on a default install). Strings and fractions are refused.
 - `idempotency_key`: 16–64 characters of `A-Z a-z 0-9 _ -`, chosen by the caller,
   unique per user. Sending the same key again returns the first transfer
-  (`replayed: true`) and debits nothing; the same key with a different amount or
-  destination is refused.
+  (`replayed: true`) and debits nothing, also while a model request is in
+  progress; the same key with a different amount or destination is refused.
 
 Success:
 
@@ -49,9 +55,10 @@ Refusals (`success: false`, `code`):
 
 | code | meaning |
 |---|---|
-| `wallet_transfer_disabled` | switched off, options invalid, no signing key configured, or the site runs with Redis (`REDIS_CONN_STRING`) or `BATCH_UPDATE_ENABLED` (transfers are never allowed there, see "Why not with Redis") |
+| `wallet_transfer_disabled` | switched off, options invalid, no signing key configured, or the site runs with Redis (`REDIS_CONN_STRING`) or `BATCH_UPDATE_ENABLED` (transfers are never allowed there, see "Why not with Redis"), or requests in progress are not counted |
 | `wallet_transfer_invalid_request` | bad JSON, unknown field, bad amount or key |
 | `wallet_transfer_destination_not_allowed` | destination not on the allow list |
+| `wallet_transfer_requests_in_progress` | the account has a model request in progress; send the same request again when it is over |
 | `wallet_transfer_insufficient_balance` | balance too low (`data.available_quota`) |
 | `wallet_transfer_exceeds_paid` | more than the paid-for allowance (`data.available_quota`) |
 | `wallet_transfer_daily_limit` | per-account daily limit reached (`data.available_quota`) |
@@ -69,7 +76,13 @@ the site does not run with Redis (with Redis this endpoint answers
 
 ## Money rules
 
-All in one database transaction, after locking the user row (`SELECT … FOR
+A transfer is refused while a model request of the account is in progress, and
+while a transfer runs the account's new model requests get the usual 429
+`too_many_concurrent_requests`: a request may start on a balance above the trust
+threshold without reserving, and would then be charged to a balance that has
+left. Tips do the same.
+
+Then, all in one database transaction, after locking the user row (`SELECT … FOR
 UPDATE` on MySQL/PostgreSQL; SQLite runs write transactions one at a time):
 
 1. the key is not used yet (otherwise: replay);
@@ -136,10 +149,14 @@ Redis.
    (`wallet_transfer_disabled`). Turning Redis on later switches the feature
    off, query endpoint included (transfers already made stay in the table for
    reconciliation).
-2. Make sure the running image contains the commit that refuses Redis (fork
+2. Make sure `matcha_concurrency.max_in_flight_per_user` is not `0` and the site
+   runs as one instance (requests in progress are counted in memory). After
+   changing it from `0`, wait until requests that started before are over, or
+   restart, before switching transfers on.
+3. Make sure the running image contains the commit that refuses Redis (fork
    commit "wallet transfer is off with Redis"); an image with only the earlier
    cache handling must not be switched on with Redis.
-3. Look for success rows without a provider and check their amounts are
+4. Look for success rows without a provider and check their amounts are
    plain USD figures (single to low hundreds):
 
    ```sql
@@ -152,7 +169,7 @@ Redis.
 
    Rows above 10,000 count as nothing; rows below are capped at what was paid
    at the current `Price`.
-4. Check the `Price` option is the real list price (yuan per USD).
+5. Check the `Price` option is the real list price (yuan per USD).
 
 ## Options (`PUT /api/option/`)
 
@@ -209,6 +226,13 @@ MATCHA_TEST_POSTGRES_DSN='host=127.0.0.1 port=55432 user=postgres password=… d
 MATCHA_TEST_MYSQL_DSN='root:…@tcp(127.0.0.1:53306)/wt?charset=utf8mb4&parseTime=True&loc=Local' \
 MATCHA_TEST_REDIS_ADDR='127.0.0.1:56379' \
 go test -count=1 -run 'WalletTransferRacesOn|WalletTransferRedisHerd' ./model/
+```
+
+The endpoint tests (a transfer and a model request exclude each other) take the
+same two variables. Run the packages one after the other: both empty the tables.
+
+```sh
+MATCHA_TEST_POSTGRES_DSN='…' MATCHA_TEST_MYSQL_DSN='…' go test -count=1 -run 'WalletTransfer' ./controller/
 ```
 
 With Redis: `TestWalletTransferRefusedWithRedis` and
