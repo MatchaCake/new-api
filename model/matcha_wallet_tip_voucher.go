@@ -102,15 +102,16 @@ func ValidMatchaPetId(id string) bool {
 	return matchaPetIdPattern.MatchString(id)
 }
 
-// validWalletTipName accepts 1 to 64 visible characters on one line. Control
-// characters and those that change the text direction are refused; the
-// zero-width joiner of composed emoji is not.
+// validWalletTipName accepts 1 to 64 characters on one line. Control
+// characters and those that change the text direction are refused; the other
+// invisible ones are needed by some scripts and emoji. desk-pets has the
+// stricter rules for names.
 func validWalletTipName(name string) bool {
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > walletTipNameMaxRunes {
 		return false
 	}
 	for _, r := range name {
-		if !unicode.IsGraphic(r) && r != '\u200d' {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control) {
 			return false
 		}
 	}

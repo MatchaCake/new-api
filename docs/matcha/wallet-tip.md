@@ -33,7 +33,8 @@ Options are whole numbers without sign, space or point. Days change at 00:00
 UTC+8. In addition one account can tip the same author 3 times a day (fixed).
 
 The site must run as **one instance**: requests in progress are counted in
-memory.
+memory. After changing `max_in_flight_per_user` from `0`, wait until requests
+that started before are over (or restart) before switching tipping on.
 
 `MATCHA_PETS_STATUS_PUBLIC_KEYS` (same format, another key pair) belongs to the
 account-state query below and does not affect tipping.
@@ -55,7 +56,8 @@ Usage counts against paid quota first. Who paid $10, got $5 free and used $8
 can tip $2.
 
 One transaction (SQLite: `BEGIN IMMEDIATE`; MySQL, PostgreSQL: both user rows
-locked, lower id first): look for the key again, check both accounts, sums and
+locked, lower id first, but an invited account before its inviter, as in the
+settlement of a top-up): look for the key again, check both accounts, sums and
 limits, `UPDATE … SET quota = quota - q WHERE quota >= q`, `UPDATE … SET quota =
 quota + q WHERE quota <= max - q`, insert the row. Any failure rolls all of it
 back. Unique indexes on (payer, idempotency key) and on the voucher's `jti` back
@@ -73,7 +75,7 @@ deduction**. The deduction is
 - 0 for an account without tips (unchanged result);
 - what it tipped, for an account that only sent tips;
 - what it tipped **plus everything it used** or spent on subscriptions, once it
-  ever received a tip. Otherwise a received tip could leave as paid quota that
+  received a tip (one that was reversed in full does not count). Otherwise a received tip could leave as paid quota that
   is long spent.
 
 ## User endpoints
@@ -117,11 +119,12 @@ X-Security-Proof: <proof_token>
   "balance_after": 3500000, "created_at": 1797930123, "replayed": false}}
 ```
 
-**After a timeout or any unclear answer** ask `by-key`, or send the same request
-again: it returns the first tip (`replayed: true`) without a new confirmation,
-also when the voucher has expired. Never retry with a new key before `by-key`
-answered `wallet_tip_not_found` and the first request is over. A confirmation is
-spent when it is checked; after a later refusal the user confirms again.
+**After a timeout or any unclear answer** send the same request again, or ask
+`by-key`: both wait for a request of the account that is still running, then
+return its tip (`replayed: true`) without a new confirmation, also when the
+voucher has expired. Keep the key until one of them has answered; a new key is a
+new tip. A confirmation is spent when it is checked; after a later refusal the
+user confirms again, with the same key.
 
 | code | meaning |
 |---|---|
@@ -142,7 +145,8 @@ spent when it is checked; after a later refusal the user confirms again.
 
 ### `GET /api/user/self/wallet/tips/by-key/:key`
 
-The caller's tip in the same shape, or `wallet_tip_not_found`. Works while off.
+The caller's tip in the same shape, or `wallet_tip_not_found`. Works while off,
+when the POST above only answers `wallet_tip_disabled`.
 
 ### `GET /api/user/self/wallet/tips?direction=sent|received&limit=20&cursor=…`
 
@@ -217,15 +221,18 @@ at most 120 s old. 404 until `MATCHA_PETS_STATUS_PUBLIC_KEYS` is set.
 
 ## Rollout
 
-1. Back up the database. Deploy with tipping off; the tables are created at
+1. Look at `SELECT sql FROM sqlite_master WHERE name = 'users'`: it must say
+   `AUTOINCREMENT`. Without it the id of a deleted account can come back and
+   bring its public number to somebody else.
+2. Back up the database. Deploy with tipping off; the tables are created at
    start. Check `summary`: 0 tips, `ok: true`; `allowance`: `enabled: false`;
    one transfer-out allowance unchanged.
-2. Set `MATCHA_PETS_VOUCHER_PUBLIC_KEYS` and restart. A malformed value is
+3. Set `MATCHA_PETS_VOUCHER_PUBLIC_KEYS` and restart. A malformed value is
    reported once in the start log and counts as not set.
-3. Set the options, `enabled` last. Start with `daily_usd` = `2`.
-4. Make one real tip between two own accounts, look at both logs, the row and
+4. Set the options, `enabled` last. Start with `daily_usd` = `2`.
+5. Make one real tip between two own accounts, look at both logs, the row and
    `summary`, then reverse it.
-5. Let the hourly check read `summary.ok`.
+6. Let the hourly check read `summary.ok`.
 
 Stop: `matcha_wallet_tip.enabled` = `false`. Works at once; lists, `by-key`,
 reversal and `summary` go on.

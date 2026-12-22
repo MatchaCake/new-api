@@ -69,6 +69,11 @@ func TestVerifyWalletTipVoucher(t *testing.T) {
 		assert.Equal(t, valid, err == nil, "%d seconds after issue", offset)
 	}
 
+	for _, name := range []string{"👩\u200d🎨", "می\u200cخواهم", "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", "a\u00adb", `<&">`, strings.Repeat("字", 64)} {
+		_, err := VerifyWalletTipVoucher(build(claim("author_name", name)), keys, now)
+		assert.NoError(t, err, "%q", name)
+	}
+
 	good := build(nil)
 	segments := strings.Split(good, ".")
 	none := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"matcha-tip-voucher+jwt","kid":"v1"}`))
@@ -115,6 +120,9 @@ func TestVerifyWalletTipVoucher(t *testing.T) {
 		"author too long":     {"author_name", strings.Repeat("字", 65)},
 		"name with line":      {"pet_name", "a\nb"},
 		"name with direction": {"pet_name", "a\u202eb"},
+		"name with isolate":   {"pet_name", "a\u2067b"},
+		"line separator":      {"author_name", "a\u2028b"},
+		"C1 control":          {"author_name", "a\u0085b"},
 	} {
 		bad[name] = build(claim(change[0].(string), change[1]))
 	}
