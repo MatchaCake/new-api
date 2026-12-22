@@ -22,7 +22,7 @@ func TestMatchaDeskSignedClaims(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	seen := make(map[string]bool)
 	for _, paid := range []bool{false, true, true} {
-		raw, err := signDeskTicket(key, 42, device, deskAudienceRemote, paid, now)
+		raw, err := signDeskTicket(key, "42", device, deskAudienceRemote, paid, now)
 		require.NoError(t, err)
 		token, err := jwt.Parse(raw, func(*jwt.Token) (any, error) { return pub, nil },
 			jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithAudience("matcha-desk-remote"), jwt.WithIssuer("new-api"))
@@ -42,19 +42,19 @@ func TestMatchaDeskSignedClaims(t *testing.T) {
 }
 
 func TestMatchaDeskTicketAudience(t *testing.T) {
-	for requested, want := range map[string]string{"": "matcha-desk-remote", "matcha-desk-remote": "matcha-desk-remote", "matcha-desk-sync": "matcha-desk-sync"} {
+	for requested, want := range map[string]string{"": "matcha-desk-remote", "matcha-desk-remote": "matcha-desk-remote", "matcha-desk-sync": "matcha-desk-sync", "matcha-desk-pets": "matcha-desk-pets"} {
 		got, ok := deskTicketAudience(requested)
 		require.True(t, ok, requested)
 		require.Equal(t, want, got)
 	}
-	for _, bad := range []string{"matcha-desk", "MATCHA-DESK-SYNC", "matcha-desk-sync ", "tearoom", "*"} {
+	for _, bad := range []string{"matcha-desk", "MATCHA-DESK-SYNC", "matcha-desk-sync ", "matcha-desk-pet", "tearoom", "*"} {
 		_, ok := deskTicketAudience(bad)
 		require.False(t, ok, bad)
 	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	device := base64.RawURLEncoding.EncodeToString(pub)
-	raw, err := signDeskTicket(key, 7, device, deskAudienceSync, true, time.Now())
+	raw, err := signDeskTicket(key, "7", device, deskAudienceSync, true, time.Now())
 	require.NoError(t, err)
 	parse := func(aud string) error {
 		_, err := jwt.Parse(raw, func(*jwt.Token) (any, error) { return pub, nil },
