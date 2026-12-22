@@ -24,6 +24,7 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.MatchaAPIRequestBodyLimit()) // fork: 1 MB for users, 16 MB for admins
 	registerMatchaDeskTicket(apiRouter)
 	registerMatchaDeskPaidAdmin(apiRouter)
+	registerMatchaWalletTips(apiRouter)
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
 		apiRouter.GET("/setup", controller.GetSetup)

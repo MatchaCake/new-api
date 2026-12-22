@@ -36,7 +36,7 @@ func setWalletTransferOptionsForTest(t *testing.T, values map[string]string) {
 func setupWalletTransferControllerTest(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.MatchaWalletTransfer{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.MatchaWalletTransfer{}, &model.MatchaWalletTip{}))
 	oldQuotaPerUnit := common.QuotaPerUnit
 	oldPrice := operation_setting.Price
 	old := operation_setting.GetMatchaWalletTransferSetting()

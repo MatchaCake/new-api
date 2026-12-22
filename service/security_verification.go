@@ -266,6 +266,12 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = struct{}{}
+	case VerificationScopeWalletTip: // fork: matcha_wallet_tip_verification.go
+		context, ok := walletTipVerificationContext(operation.Context, len(fields))
+		if !ok {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
 	default:
 		return VerificationBinding{}, ErrProofScope
 	}
@@ -347,6 +353,8 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 				methods = []string{VerificationMethodOAuth}
 			}
 		}
+	case VerificationScopeWalletTip: // fork: matcha_wallet_tip_verification.go
+		methods = walletTipVerificationMethods(methods, state)
 	default:
 		return nil, ErrProofScope
 	}
