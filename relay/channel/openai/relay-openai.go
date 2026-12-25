@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"cmp"
 	"fmt"
 	"io"
 	"net/http"
@@ -131,6 +130,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 		if len(data) > 0 {
 			omitted.observeChunk(data)
+			collectConvertedReply(info, data, &responseTextBuilder, &toolCount)
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
@@ -202,26 +202,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 func scanChatStream(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, handle func(string, *helper.StreamResult)) {
 	seen := make(map[string]struct{})
 	var names []string
-	var convertedText strings.Builder
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		frame := observeStreamChoices(info, data, seen, &names)
-		// 转 Claude 和 Gemini 时，客户端的 RelayMode 不会走 Chat 的文本估算。
-		// 复用已解码的上游帧，避免改变给客户端补发的 usage。
-		if frame != nil && (info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini) {
-			for _, choice := range frame.Choices {
-				convertedText.WriteString(ojson.ParseBytes(choice.Delta.Content).Str)
-				convertedText.WriteString(cmp.Or(ojson.ParseBytes(choice.Delta.ReasoningContent).Str, ojson.ParseBytes(choice.Delta.Reasoning).Str))
-			}
-		}
+		observeStreamChoices(info, data, seen, &names)
 		for _, name := range names {
 			info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 		}
 		names = names[:0]
 		handle(data, sr)
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
-	if convertedText.Len() > 0 {
-		service.EstimateForwardedOutput(info, info.Generation.Usage, func() string { return withoutInlineImages(convertedText.String()) })
-	}
 	info.StreamStatus.RequireTerminal()
 }
 
