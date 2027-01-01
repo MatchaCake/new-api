@@ -37,7 +37,7 @@ func SetUpLogger(server *gin.Engine) {
 			if strings.HasPrefix(path, "/api/oauth/") || strings.HasPrefix(path, "/oauth/") {
 				path, _, _ = strings.Cut(path, "?")
 			} else if param.Request.URL.RawQuery != "" {
-				query := param.Request.URL.Query().Encode()
+				query := matchaAccessLogQuery(param.Request.URL).Encode() // fork: channel keys
 				path = param.Request.URL.EscapedPath() + relaycommon.SanitizeURLForLog("?"+query)
 			} else {
 				// param.Path keeps the query the request arrived with, including a
